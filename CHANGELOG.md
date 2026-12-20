@@ -4,6 +4,10 @@
 
 ### Changed
 - Changed project license from MIT to BSD-3-Clause ([LICENSE](LICENSE)).
+- Updated repository and dependency URLs in `h.toml`, `h.lock`, `CONTRIBUTING.md`, and `scripts/install.sh` from `buntatoes` to `hlangdev` (`fb05553`).
+
+### Removed
+- Removed `CLA.md` and `.github/PULL_REQUEST_TEMPLATE.md` (`795387d`).
 
 ## 0.1.0
 

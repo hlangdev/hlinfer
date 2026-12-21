@@ -1,0 +1,251 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+# Tests for chat templates, tool-call parsing, <think> splitting, stop filters,
+# Responses API conversion, and workspace-confined coding tools.
+
+import "std/fs" as fs
+import "std/json" as json
+import "std/path" as path
+import "std/str" as str
+import "std/test" as test
+import "hltensor" as hlt
+import "hltensor/tokenizer" as hltok
+import "../src/chat_template" as ct
+import "../src/tools" as tools
+
+def cleanup_ws(p: String) -> Void
+  _ = fs.remove_all(p)
+end
+
+def no_ask_cb(_n: String, _p: String) -> String
+  "n"
+end
+
+def make_chatml_tok() -> hltok.BpeTokenizer?
+  tok_json = "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0,\"b\":1},\"merges\":[]},\"added_tokens\":[{\"id\":2,\"content\":\"<|im_start|>\",\"special\":true},{\"id\":3,\"content\":\"<|im_end|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\"}}"
+  match hlt.parse_tokenizer_json_str(tok_json)
+  when .ok(t)
+    t
+  when .err(e)
+    test.fail("make_chatml_tok: #{e}")
+    nil
+  end
+end
+
+def make_llama3_tok() -> hltok.BpeTokenizer?
+  tok_json = "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0,\"b\":1},\"merges\":[]},\"added_tokens\":[{\"id\":2,\"content\":\"<|begin_of_text|>\",\"special\":true},{\"id\":3,\"content\":\"<|start_header_id|>\",\"special\":true},{\"id\":4,\"content\":\"<|end_header_id|>\",\"special\":true},{\"id\":5,\"content\":\"<|eot_id|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\"}}"
+  match hlt.parse_tokenizer_json_str(tok_json)
+  when .ok(t)
+    t
+  when .err(e)
+    test.fail("make_llama3_tok: #{e}")
+    nil
+  end
+end
+
+def test_think_split_and_streaming() -> Void
+  s1 = ct.split_think_tags("<think>step 1\nstep 2</think>\nFinal answer.")
+  test.assert(s1.reasoning == "step 1\nstep 2", "extracted think body")
+  test.assert(s1.content == "Final answer.", "clean visible content after think")
+
+  s2 = ct.split_think_tags("<think>unfinished thought")
+  test.assert(s2.reasoning == "unfinished thought", "unclosed think captured as reasoning")
+  test.assert(s2.content == "", "unclosed think leaves empty visible content")
+
+  s3 = ct.split_think_tags("Plain reply without tags.")
+  test.assert(s3.reasoning == "", "no reasoning")
+  test.assert(s3.content == "Plain reply without tags.", "plain content preserved")
+
+  # Feed 1-2 character chunks across <think> and </think> boundaries.
+  tp = ct.ThinkStreamParser.new()
+  chunks = ["<th", "ink>", "rea", "son", "</th", "ink>", "\n", "Hel", "lo!"]
+  r_acc = ""
+  c_acc = ""
+  for ch in chunks
+    d = tp.push(ch)
+    r_acc = r_acc + d.reasoning
+    c_acc = c_acc + d.content
+  end
+  d_end = tp.flush()
+  r_acc = r_acc + d_end.reasoning
+  c_acc = c_acc + d_end.content
+  test.assert(r_acc == "reason", "stream think reasoning exact (got '#{r_acc}')")
+  test.assert(c_acc == "Hello!", "stream think visible exact (got '#{c_acc}')")
+end
+
+def test_stop_filter_chunk_boundaries() -> Void
+  sf = ct.StopFilter.new(["</end>", "STOP"])
+  out = ""
+  for ch in ["Hello ", "wor", "ld</", "en", "d>trailing"]
+    out = out + sf.push(ch)
+  end
+  out = out + sf.flush()
+  test.assert(sf.matched, "stop filter matched")
+  test.assert(sf.matched_stop == "</end>", "matched exact stop string")
+  test.assert(out == "Hello world", "stop filter trimmed cleanly (got '#{out}')")
+
+  # Non-matching partial suffix must flush cleanly at end.
+  sf2 = ct.StopFilter.new(["</end>"])
+  o2 = sf2.push("value </en") + sf2.flush()
+  test.assert(!sf2.matched, "partial suffix did not trigger false match")
+  test.assert(o2 == "value </en", "partial suffix flushed cleanly")
+end
+
+def test_tool_call_parsing_and_chat_templates() -> Void
+  raw = "<think>Check Makefile first.</think>\nI will inspect two files.\n<tool_call>\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"Makefile\",\"start_line\":1}}\n</tool_call>\n<tool_call>\n{\"name\":\"list_dir\",\"arguments\":{\"path\":\".\"}}\n</tool_call>"
+  pa = ct.parse_tool_calls(raw, "call_")
+  test.assert(pa.reasoning == "Check Makefile first.", "parsed reasoning before tool calls")
+  test.assert(pa.content == "I will inspect two files.", "preserved prose outside tool tags")
+  test.assert(pa.tool_calls.len == 2, "parsed 2 tool calls")
+  test.assert(pa.tool_calls[0].id == "call_1", "call 1 id")
+  test.assert(pa.tool_calls[0].name == "read_file", "call 1 name")
+  test.assert(str.contains(pa.tool_calls[0].arguments, "\"Makefile\""), "call 1 args json")
+  test.assert(pa.tool_calls[1].id == "call_2", "call 2 id")
+  test.assert(pa.tool_calls[1].name == "list_dir", "call 2 name")
+
+  # ChatML template with developer message, tools, assistant tool_call, and tool response.
+  tok_cm = make_chatml_tok()
+  if tok_cm == nil
+    return
+  end
+  tdefs = [ct.ToolDef.new("read_file", "Read a file", "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}")]
+  msgs = [
+    ct.ChatMessage.new("developer", "Be concise."),
+    ct.ChatMessage.new("user", "Inspect main.hln"),
+    ct.ChatMessage.new("assistant", "", "", "", [ct.ToolCall.new("call_1", "read_file", "{\"path\":\"main.hln\"}")]),
+    ct.ChatMessage.new("tool", "1 | def main() -> I32", "read_file", "call_1")
+  ]
+  prompt_cm = ct.format_chat_messages("qwen3", tok_cm, msgs, tdefs, true)
+  test.assert(str.contains(prompt_cm, "<|im_start|>system\nBe concise."), "chatml developer mapped to system")
+  test.assert(str.contains(prompt_cm, "<tools>"), "chatml includes tool block")
+  test.assert(str.contains(prompt_cm, "/no_think"), "qwen3 no_think injected on last user turn")
+  test.assert(str.contains(prompt_cm, "<tool_call>"), "assistant prior tool call formatted")
+  test.assert(str.contains(prompt_cm, "<tool_response>\n1 | def main() -> I32\n</tool_response>"), "tool response formatted")
+  test.assert(str.ends_with(prompt_cm, "<|im_start|>assistant\n"), "ends with assistant turn prompt")
+
+  # Llama 3 template check.
+  tok_l3 = make_llama3_tok()
+  if tok_l3 == nil
+    return
+  end
+  prompt_l3 = ct.format_chat_messages("llama", tok_l3, msgs, tdefs, false)
+  test.assert(str.starts_with(prompt_l3, "<|begin_of_text|><|start_header_id|>system<|end_header_id|>"), "llama3 header")
+  test.assert(str.contains(prompt_l3, "<|start_header_id|>ipython<|end_header_id|>"), "llama3 ipython tool role")
+end
+
+def test_responses_and_chat_json_adapters() -> Void
+  resp_req = "{\"instructions\":\"System rules.\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Check build\"}]},{\"type\":\"function_call\",\"call_id\":\"fc_9\",\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"h.toml\\\"}\"},{\"type\":\"function_call_output\",\"call_id\":\"fc_9\",\"output\":\"name = hlinfer\"}],\"tools\":[{\"type\":\"function\",\"name\":\"read_file\",\"description\":\"Read file\",\"parameters\":{\"type\":\"object\"}}]}"
+  root = match json.parse(resp_req)
+  when .ok(v)
+    v
+  when .err(e)
+    test.fail("parse responses req json: #{e}")
+    return
+  end
+  msgs = ct.responses_input_to_messages(json.obj_get_str(root, "instructions") ?? "", json.obj_get(root, "input"))
+  test.assert(msgs.len == 4, "responses converted 4 messages (got #{msgs.len})")
+  test.assert(msgs[0].role == "system" and msgs[0].content == "System rules.", "instructions -> system")
+  test.assert(msgs[1].role == "user" and msgs[1].content == "Check build", "input_text part extracted")
+  test.assert(msgs[2].role == "assistant" and msgs[2].tool_calls.len == 1 and msgs[2].tool_calls[0].id == "fc_9", "function_call converted")
+  test.assert(msgs[3].role == "tool" and msgs[3].tool_call_id == "fc_9" and msgs[3].content == "name = hlinfer", "function_call_output converted")
+
+  tarr = json.as_arr(json.obj_get(root, "tools") ?? json.j_null())
+  test.assert(tarr != nil, "tools array present")
+  if tarr != nil
+    tdefs = ct.parse_tools_json(tarr)
+    test.assert(tdefs.len == 1 and tdefs[0].name == "read_file", "responses flat tool def parsed")
+  end
+end
+
+def test_workspace_tools_confinement_and_approvals() -> Void
+  root = path.join(fs.temp_dir(), "hlinfer_tools_ws_test")
+  outside = path.join(fs.temp_dir(), "hlinfer_tools_outside_test")
+  _ = fs.remove_all(root)
+  _ = fs.remove_all(outside)
+  test.assert(fs.mkdir_all(root), "mkdir ws root")
+  test.assert(fs.mkdir_all(outside), "mkdir outside dir")
+  defer cleanup_ws(root)
+  defer cleanup_ws(outside)
+
+  secret_out = path.join(outside, "secret.txt")
+  test.assert(fs.write_file(secret_out, "outside secret"), "write outside secret")
+  test.assert(fs.write_file(path.join(root, "AGENTS.md"), "Always run tests."), "write AGENTS.md")
+  _ = fs.symlink(secret_out, path.join(root, "escape_link.txt"))
+
+  ws = tools.ToolWorkspace.new(root, tools.approval_auto())
+
+  # 1. write_file creating nested directory
+  r_w = tools.execute_tool_call(ws, ct.ToolCall.new("c1", "write_file", "{\"path\":\"src/app.hln\",\"content\":\"def add(a: I32, b: I32) -> I32\\n  a - b\\nend\\n\"}"), &no_ask_cb)
+  test.assert(r_w.ok, "write_file succeeded: #{r_w.output}")
+
+  # 2. read_file with line range
+  r_r = tools.execute_tool_call(ws, ct.ToolCall.new("c2", "read_file", "{\"path\":\"src/app.hln\",\"start_line\":1,\"end_line\":2}"), &no_ask_cb)
+  test.assert(r_r.ok and str.contains(r_r.output, "1 | def add") and str.contains(r_r.output, "2 |   a - b"), "read_file line-numbered output")
+
+  # 3. edit_file unique replacement + diff preview
+  r_e = tools.execute_tool_call(ws, ct.ToolCall.new("c3", "edit_file", "{\"path\":\"src/app.hln\",\"old_text\":\"  a - b\",\"new_text\":\"  a + b\"}"), &no_ask_cb)
+  test.assert(r_e.ok, "edit_file succeeded: #{r_e.output}")
+  test.assert(str.contains(r_e.diff_preview, "-  a - b") and str.contains(r_e.diff_preview, "+  a + b"), "edit_file diff preview")
+
+  # edit_file rejects missing match
+  r_em = tools.execute_tool_call(ws, ct.ToolCall.new("c4", "edit_file", "{\"path\":\"src/app.hln\",\"old_text\":\"nonexistent\",\"new_text\":\"x\"}"), &no_ask_cb)
+  test.assert(!r_em.ok and str.contains(r_em.output, "not found"), "edit_file rejects missing old_text")
+
+  # edit_file rejects ambiguous multiple matches
+  _ = tools.execute_tool_call(ws, ct.ToolCall.new("c5", "write_file", "{\"path\":\"dup.txt\",\"content\":\"foo\\nfoo\\n\"}"), &no_ask_cb)
+  r_ed = tools.execute_tool_call(ws, ct.ToolCall.new("c6", "edit_file", "{\"path\":\"dup.txt\",\"old_text\":\"foo\",\"new_text\":\"bar\"}"), &no_ask_cb)
+  test.assert(!r_ed.ok and str.contains(r_ed.output, "matched 2 times"), "edit_file rejects ambiguous match")
+
+  # 4. list_dir
+  r_ls = tools.execute_tool_call(ws, ct.ToolCall.new("c7", "list_dir", "{\"path\":\".\",\"max_depth\":2}"), &no_ask_cb)
+  test.assert(r_ls.ok and str.contains(r_ls.output, "src/") and str.contains(r_ls.output, "app.hln"), "list_dir tree")
+
+  # 5. find_files
+  r_ff = tools.execute_tool_call(ws, ct.ToolCall.new("c8", "find_files", "{\"pattern\":\"*.hln\"}"), &no_ask_cb)
+  test.assert(r_ff.ok and str.contains(r_ff.output, "src/app.hln") and !str.contains(r_ff.output, "dup.txt"), "find_files glob")
+
+  # 6. grep_search (also verify binary file skipped)
+  bin_bytes = Heap.alloc_slice[U8](8)
+  defer Heap.free_slice(bin_bytes)
+  bin_bytes[0] = 'a'
+  bin_bytes[1] = 0
+  bin_bytes[2] = '+'
+  bin_bytes[3] = 'b'
+  test.assert(fs.write_bytes(path.join(root, "blob.bin"), bin_bytes), "write binary blob")
+  r_gp = tools.execute_tool_call(ws, ct.ToolCall.new("c9", "grep_search", "{\"pattern\":\"a + b\"}"), &no_ask_cb)
+  test.assert(r_gp.ok and str.contains(r_gp.output, "src/app.hln:2:"), "grep_search hit")
+
+  # 7. run_command
+  r_cmd = tools.execute_tool_call(ws, ct.ToolCall.new("c10", "run_command", "{\"command\":\"pwd && echo ok_out\"}"), &no_ask_cb)
+  test.assert(r_cmd.ok and str.contains(r_cmd.output, "exit_code: 0") and str.contains(r_cmd.output, "ok_out"), "run_command captured output")
+
+  # 8. Path confinement blocks traversal, absolute outside path, and symlink escape!
+  r_esc1 = tools.execute_tool_call(ws, ct.ToolCall.new("c11", "read_file", "{\"path\":\"../hlinfer_tools_outside_test/secret.txt\"}"), &no_ask_cb)
+  test.assert(!r_esc1.ok and str.contains(r_esc1.output, "escapes workspace"), "blocked .. traversal")
+  r_esc2 = tools.execute_tool_call(ws, ct.ToolCall.new("c12", "read_file", "{\"path\":\"escape_link.txt\"}"), &no_ask_cb)
+  test.assert(!r_esc2.ok and str.contains(r_esc2.output, "escapes workspace"), "blocked symlink escape")
+  r_esc3 = tools.execute_tool_call(ws, ct.ToolCall.new("c13", "write_file", "{\"path\":\"../pwn.txt\",\"content\":\"no\"}"), &no_ask_cb)
+  test.assert(!r_esc3.ok and str.contains(r_esc3.output, "escapes workspace"), "blocked write_file traversal")
+
+  # 9. Approval gating: read-only blocks mutations, allows reads
+  ws_ro = tools.ToolWorkspace.new(root, tools.approval_read_only())
+  ro_read = tools.execute_tool_call(ws_ro, ct.ToolCall.new("c14", "read_file", "{\"path\":\"src/app.hln\"}"), &no_ask_cb)
+  test.assert(ro_read.ok, "read-only allows read_file")
+  ro_write = tools.execute_tool_call(ws_ro, ct.ToolCall.new("c15", "write_file", "{\"path\":\"x.txt\",\"content\":\"1\"}"), &no_ask_cb)
+  test.assert(!ro_write.ok and ro_write.denied, "read-only blocks write_file")
+  ro_cmd = tools.execute_tool_call(ws_ro, ct.ToolCall.new("c16", "run_command", "{\"command\":\"echo hi\"}"), &no_ask_cb)
+  test.assert(!ro_cmd.ok and ro_cmd.denied, "read-only blocks run_command")
+
+  # Approval gating: ask mode declines on 'n' and upgrades to auto on 'a'
+  ws_ask = tools.ToolWorkspace.new(root, tools.approval_ask())
+  ask_deny = tools.execute_tool_call(ws_ask, ct.ToolCall.new("c17", "write_file", "{\"path\":\"deny.txt\",\"content\":\"no\"}"), fn(_n: String, _p: String) -> String do "n" end)
+  test.assert(!ask_deny.ok and ask_deny.denied and !fs.exists(path.join(root, "deny.txt")), "ask mode denies on n")
+  ask_all = tools.execute_tool_call(ws_ask, ct.ToolCall.new("c18", "write_file", "{\"path\":\"allow.txt\",\"content\":\"yes\"}"), fn(_n: String, _p: String) -> String do "a" end)
+  test.assert(ask_all.ok and ws_ask.approval_mode == tools.approval_auto(), "ask mode upgrades to auto on a")
+
+  # 10. Workspace system prompt includes cwd, files, and AGENTS.md
+  sys_p = tools.build_workspace_system_prompt(ws.root, "Extra rule.")
+  test.assert(str.contains(sys_p, ws.root), "sys prompt has root")
+  test.assert(str.contains(sys_p, "Always run tests."), "sys prompt includes AGENTS.md")
+  test.assert(str.contains(sys_p, "Extra rule."), "sys prompt includes extra instructions")
+end

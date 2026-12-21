@@ -1,9 +1,9 @@
 [package]
 name = "hlinfer"
-version = "0.1.0"
+version = "0.2.0"
 license = "BSD-3-Clause"
 entry = "src/hlinfer.hln"
 opt = 3
 
 [dependencies]
-hltensor = { github = "hlangdev/hllibs", tag = "v0.2.0", subdir = "hltensor" }
+hltensor = { github = "hlangdev/hllibs", tag = "v0.5.0", subdir = "hltensor" }

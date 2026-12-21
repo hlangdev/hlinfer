@@ -2,7 +2,16 @@
 
 ## [Unreleased]
 
+### Added
+- KV-cache prefix reuse (`common_prefix_len`, `rewind_session_for_prefix`, `generate_stream_ex`) across consecutive turns and API requests, reporting `cached_tokens` vs newly prefilled tokens with bit-identical output to a full prefill.
+- Streaming stop-sequence filtering (`StopFilter`), `<think>...</think>` reasoning extraction (`split_think_tags`, `ThinkStreamParser`), Hermes/Qwen `<tool_call>` parsing and multi-turn chat template formatting (`src/chat_template.hln`), and `config.json` `rope_scaling` support for extended context windows.
+- OpenAI and Codex CLI compatible HTTP/1.1 API server (`hlinfer serve`, `src/server.hln`) implementing `GET /health`, `GET /v1/models`, `POST /v1/chat/completions` (JSON + SSE + `tool_calls` + `reasoning_content` + usage), and `POST /v1/responses` (JSON + SSE + `function_call` + `function_call_output`), with optional bearer auth (`--api-key`) and CORS headers.
+- Built-in local coding agent (`hlinfer agent`, `src/agent.hln`, `src/tools.hln`) supporting interactive and one-shot modes, workspace-confined tools (`read_file`, `write_file`, `edit_file` with diff previews, `list_dir`, `find_files`, `grep_search`, `run_command`), approval policies (`ask`, `auto`, `read-only`), `AGENTS.md` context injection, and `/compact` / `/approval` slash commands.
+- Expanded built-in coding model aliases (`qwen2.5-coder:7b`, `qwen2.5-coder:14b`, `qwen3:8b`, `qwen3:14b`, `qwen3:32b`, `deepseek-r1:7b`, `deepseek-r1:14b`) and optional Vulkan compute selection (`--device cpu|gpu|auto` via `hltensor/gpu` for `f32`, `q8_0`, and `q4_0` weights with CPU fallback).
+- Regression tests in `tests/hlinfer_test.hln`, `tests/chat_tools_test.hln`, and `tests/server_agent_test.hln` covering KV-cache prefix reuse parity, RoPE scaling, stop sequences, tool-call parsing, workspace path confinement, live loopback HTTP/SSE endpoints, and end-to-end agent tool loops.
+
 ### Changed
+- Updated `hltensor` dependency pin in `h.toml` and `h.lock` to `hlangdev/hllibs` `v0.5.0`.
 - Changed project license from MIT to BSD-3-Clause ([LICENSE](LICENSE)).
 - Updated repository and dependency URLs in `h.toml`, `h.lock`, `CONTRIBUTING.md`, and `scripts/install.sh` from `buntatoes` to `hlangdev` (`fb05553`).
 

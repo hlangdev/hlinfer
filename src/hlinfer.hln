@@ -8,6 +8,7 @@ import "std/env" as env
 import "std/fs" as fs
 import "std/http" as http
 import "std/io" as io
+import "std/json" as json
 import "std/map" as map
 import "std/math" as math
 import "std/path" as path
@@ -17,6 +18,7 @@ import "std/time" as time
 import "std/tls" as tls
 import "std/url" as url
 import "hltensor" as hlt
+import "hltensor/gpu" as hlgpu_t
 import "hltensor/model" as hlm
 import "hltensor/plane" as hlp
 import "hltensor/quant" as hlq
@@ -24,13 +26,20 @@ import "hltensor/safetensors" as hls
 import "hltensor/sample" as hlsamp
 import "hltensor/tokenizer" as hltok
 import "hltensor/weights" as hlw
+import chat_template
+import tools
+import server
+import agent
 
-const version: String = "0.1.0"
+const version: String = "0.2.0"
 const quant_f32: I32 = hlt.gemv_mode_f32
 const quant_q8: I32 = hlt.gemv_mode_q8
 const quant_q4: I32 = hlt.gemv_mode_q4
 const quant_q8k_rep: I32 = hlt.gemv_mode_q8k_rep
 const quant_q4k_rep: I32 = hlt.gemv_mode_q4k_rep
+const device_cpu: I32 = 0
+const device_gpu: I32 = 1
+const device_auto: I32 = 2
 
 extern "C" def c_strtod(s: Ptr[U8], endp: Ptr[Void]?) -> F64 = "strtod"
 @[cfg(not(windows))]
@@ -48,9 +57,16 @@ def builtin_aliases() -> Array[ModelAlias]
     ModelAlias { alias: "qwen3:0.6b", repo: "Qwen/Qwen3-0.6B" },
     ModelAlias { alias: "qwen3:1.7b", repo: "Qwen/Qwen3-1.7B" },
     ModelAlias { alias: "qwen3:4b", repo: "Qwen/Qwen3-4B" },
+    ModelAlias { alias: "qwen3:8b", repo: "Qwen/Qwen3-8B" },
+    ModelAlias { alias: "qwen3:14b", repo: "Qwen/Qwen3-14B" },
+    ModelAlias { alias: "qwen3:32b", repo: "Qwen/Qwen3-32B" },
     ModelAlias { alias: "qwen2.5-coder:0.5b", repo: "Qwen/Qwen2.5-Coder-0.5B-Instruct" },
     ModelAlias { alias: "qwen2.5-coder:1.5b", repo: "Qwen/Qwen2.5-Coder-1.5B-Instruct" },
     ModelAlias { alias: "qwen2.5-coder:3b", repo: "Qwen/Qwen2.5-Coder-3B-Instruct" },
+    ModelAlias { alias: "qwen2.5-coder:7b", repo: "Qwen/Qwen2.5-Coder-7B-Instruct" },
+    ModelAlias { alias: "qwen2.5-coder:14b", repo: "Qwen/Qwen2.5-Coder-14B-Instruct" },
+    ModelAlias { alias: "deepseek-r1:7b", repo: "deepseek-ai/DeepSeek-R1-Distill-Qwen-7B" },
+    ModelAlias { alias: "deepseek-r1:14b", repo: "deepseek-ai/DeepSeek-R1-Distill-Qwen-14B" },
     ModelAlias { alias: "smollm2:135m", repo: "HuggingFaceTB/SmolLM2-135M-Instruct" },
     ModelAlias { alias: "smollm2:360m", repo: "HuggingFaceTB/SmolLM2-360M-Instruct" },
     ModelAlias { alias: "smollm2:1.7b", repo: "HuggingFaceTB/SmolLM2-1.7B-Instruct" },
@@ -117,6 +133,18 @@ def parse_quant_mode(raw: String) -> Result[I32, String]
     return Result[I32, String].ok(quant_f32)
   end
   Result[I32, String].err("unknown quant '#{raw}' (q4, q8, q4_0, q8_0, f32)")
+end
+
+def parse_device_mode(raw: String) -> Result[I32, String]
+  s = str.to_lower(str.trim(raw))
+  if s == "cpu" or s == ""
+    return Result[I32, String].ok(device_cpu)
+  elsif s == "gpu" or s == "vulkan"
+    return Result[I32, String].ok(device_gpu)
+  elsif s == "auto"
+    return Result[I32, String].ok(device_auto)
+  end
+  Result[I32, String].err("unknown device '#{raw}' (cpu, gpu, auto)")
 end
 
 def quant_mode_name(mode: I32) -> String
@@ -233,7 +261,75 @@ def gemv_nogc(ls: hlm.LinearStorage, fallback: I32, x: Ptr[F32], qx: Ptr[U8], y:
 end
 
 @[nogc]
-def apply_attn_post(q: Ptr[F32], kp: Ptr[F32], vp: Ptr[F32], lw: hlm.TransformerLayerWeights, qk: QkNormLayer, cfg: hlm.TransformerConfig, hd: Usize, q_dim: Usize, kv_dim: Usize, pos: Usize, eps: F32) -> Void
+def apply_rope_scaled(q: Ptr[F32], k: Ptr[F32], n_heads: Usize, n_kv_heads: Usize, head_dim: Usize, pos: Usize, rope_theta: F64, scale_factor: F64) -> Void
+  pos_f = pos.to_f64 / scale_factor
+  hd_f = head_dim.to_f64
+  pair: Usize = 0
+  while pair + 1 < head_dim
+    freq = math.pow_f64(rope_theta, -(pair.to_f64 / hd_f))
+    ang = pos_f * freq
+    c = math.cos(ang).to_f32
+    s = math.sin(ang).to_f32
+    h: Usize = 0
+    while h < n_heads
+      off = h * head_dim + pair
+      v0 = q[off]
+      v1 = q[off + 1]
+      q[off] = v0 * c - v1 * s
+      q[off + 1] = v0 * s + v1 * c
+      h += 1
+    end
+    kh: Usize = 0
+    while kh < n_kv_heads
+      off = kh * head_dim + pair
+      k0 = k[off]
+      k1 = k[off + 1]
+      k[off] = k0 * c - k1 * s
+      k[off + 1] = k0 * s + k1 * c
+      kh += 1
+    end
+    pair += 2
+  end
+end
+
+@[nogc]
+def apply_rope_neox_scaled(q: Ptr[F32], k: Ptr[F32], n_heads: Usize, n_kv_heads: Usize, head_dim: Usize, pos: Usize, rope_theta: F64, scale_factor: F64) -> Void
+  half = head_dim / 2
+  if half == 0
+    return
+  end
+  pos_f = pos.to_f64 / scale_factor
+  hd_f = head_dim.to_f64
+  i: Usize = 0
+  while i < half
+    freq = math.pow_f64(rope_theta, -((i * 2).to_f64 / hd_f))
+    ang = pos_f * freq
+    c = math.cos(ang).to_f32
+    s = math.sin(ang).to_f32
+    h: Usize = 0
+    while h < n_heads
+      off = h * head_dim + i
+      v0 = q[off]
+      v1 = q[off + half]
+      q[off] = v0 * c - v1 * s
+      q[off + half] = v0 * s + v1 * c
+      h += 1
+    end
+    kh: Usize = 0
+    while kh < n_kv_heads
+      off = kh * head_dim + i
+      k0 = k[off]
+      k1 = k[off + half]
+      k[off] = k0 * c - k1 * s
+      k[off + half] = k0 * s + k1 * c
+      kh += 1
+    end
+    i += 1
+  end
+end
+
+@[nogc]
+def apply_attn_post(q: Ptr[F32], kp: Ptr[F32], vp: Ptr[F32], lw: hlm.TransformerLayerWeights, qk: QkNormLayer, cfg: hlm.TransformerConfig, hd: Usize, q_dim: Usize, kv_dim: Usize, pos: Usize, eps: F32, rope_scale: F64 = 1.0) -> Void
   if lw.bq.len == q_dim
     hlm.vec_add_inplace(q, lw.bq.ptr, q_dim)
   end
@@ -249,7 +345,13 @@ def apply_attn_post(q: Ptr[F32], kp: Ptr[F32], vp: Ptr[F32], lw: hlm.Transformer
   if qk.k_norm.len == hd
     apply_head_rmsnorm(kp, qk.k_norm.ptr, cfg.n_kv_heads, hd, eps)
   end
-  if cfg.rope_neox
+  if rope_scale > 1.0
+    if cfg.rope_neox
+      apply_rope_neox_scaled(q, kp, cfg.n_heads, cfg.n_kv_heads, hd, pos, cfg.rope_theta, rope_scale)
+    else
+      apply_rope_scaled(q, kp, cfg.n_heads, cfg.n_kv_heads, hd, pos, cfg.rope_theta, rope_scale)
+    end
+  elsif cfg.rope_neox
     hlm.apply_rope_neox(q, kp, cfg.n_heads, cfg.n_kv_heads, hd, pos, cfg.rope_theta)
   else
     hlm.apply_rope(q, kp, cfg.n_heads, cfg.n_kv_heads, hd, pos, cfg.rope_theta)
@@ -257,7 +359,7 @@ def apply_attn_post(q: Ptr[F32], kp: Ptr[F32], vp: Ptr[F32], lw: hlm.Transformer
 end
 
 @[nogc]
-def forward_token_nogc(w: hlw.TransformerWeights, qkn: Slice[QkNormLayer], tok_id: Usize, pos: Usize, k_cache: Ptr[F32], v_cache: Ptr[F32], logits: Ptr[F32]) -> Bool
+def forward_token_nogc(w: hlw.TransformerWeights, qkn: Slice[QkNormLayer], tok_id: Usize, pos: Usize, k_cache: Ptr[F32], v_cache: Ptr[F32], logits: Ptr[F32], rope_scale: F64 = 1.0) -> Bool
   cfg = w.meta.cfg
   if pos >= cfg.max_seq
     return false
@@ -293,7 +395,7 @@ def forward_token_nogc(w: hlw.TransformerWeights, qkn: Slice[QkNormLayer], tok_i
       gemv_nogc(lw.wq, w.quant_mode, xb.ptr, qx.ptr, q.ptr)
       gemv_nogc(lw.wk, w.quant_mode, xb.ptr, qx.ptr, kp)
       gemv_nogc(lw.wv, w.quant_mode, xb.ptr, qx.ptr, vp)
-      apply_attn_post(q.ptr, kp, vp, lw, qkn[l], cfg, hd, q_dim, kv_dim, pos, eps)
+      apply_attn_post(q.ptr, kp, vp, lw, qkn[l], cfg, hd, q_dim, kv_dim, pos, eps, rope_scale)
       hlm.gqa_attention_decode(q.ptr, &k_cache[l * layer_kv], &v_cache[l * layer_kv], xb.ptr, cfg.n_heads, cfg.n_kv_heads, hd, pos + 1, scores.ptr)
       gemv_nogc(lw.wo, w.quant_mode, xb.ptr, qx.ptr, xb2.ptr)
       hlm.vec_add_inplace(x.ptr, xb2.ptr, dim)
@@ -312,6 +414,181 @@ end
 
 # --- Zero-Copy .hlmap Cache (Sub-500ms Warm Open) & Dispatch ---
 
+struct RopeScaling
+  scale_type: String
+  factor: F64
+end
+
+def parse_rope_scaling(cfg_path: String) -> RopeScaling
+  txt = fs.read_file(cfg_path)
+  if txt == nil
+    return RopeScaling { scale_type: "", factor: 1.0 }
+  end
+  root = match json.parse(txt)
+  when .ok(v)
+    v
+  when .err(_)
+    return RopeScaling { scale_type: "", factor: 1.0 }
+  end
+  rs = json.obj_get(root, "rope_scaling")
+  if rs == nil
+    return RopeScaling { scale_type: "", factor: 1.0 }
+  end
+  st = json.obj_get_str(rs, "rope_type") ?? json.obj_get_str(rs, "type") ?? ""
+  fv = json.obj_get(rs, "factor")
+  fac = 1.0
+  if fv != nil
+    f_opt = json.as_f64(fv)
+    if f_opt != nil and f_opt > 1.0
+      fac = f_opt
+    end
+  end
+  RopeScaling { scale_type: str.to_lower(st), factor: fac }
+end
+
+class GpuLayerWeights
+  wq: hlgpu_t.GpuWeightBuffer?
+  wk: hlgpu_t.GpuWeightBuffer?
+  wv: hlgpu_t.GpuWeightBuffer?
+  wo: hlgpu_t.GpuWeightBuffer?
+  w1: hlgpu_t.GpuWeightBuffer?
+  w3: hlgpu_t.GpuWeightBuffer?
+  w2: hlgpu_t.GpuWeightBuffer?
+
+  def initialize(
+      @wq: hlgpu_t.GpuWeightBuffer?,
+      @wk: hlgpu_t.GpuWeightBuffer?,
+      @wv: hlgpu_t.GpuWeightBuffer?,
+      @wo: hlgpu_t.GpuWeightBuffer?,
+      @w1: hlgpu_t.GpuWeightBuffer?,
+      @w3: hlgpu_t.GpuWeightBuffer?,
+      @w2: hlgpu_t.GpuWeightBuffer?
+    )
+  end
+
+  def destroy() -> Void
+    p = @wq
+    if p != nil
+      p.destroy()
+      @wq = nil
+    end
+    p = @wk
+    if p != nil
+      p.destroy()
+      @wk = nil
+    end
+    p = @wv
+    if p != nil
+      p.destroy()
+      @wv = nil
+    end
+    p = @wo
+    if p != nil
+      p.destroy()
+      @wo = nil
+    end
+    p = @w1
+    if p != nil
+      p.destroy()
+      @w1 = nil
+    end
+    p = @w3
+    if p != nil
+      p.destroy()
+      @w3 = nil
+    end
+    p = @w2
+    if p != nil
+      p.destroy()
+      @w2 = nil
+    end
+  end
+end
+
+class GpuModelState
+  gpu: hlgpu_t.TensorGpu
+  layers: Array[GpuLayerWeights]
+  lm_head: hlgpu_t.GpuWeightBuffer?
+  freed: Bool
+
+  def initialize(@gpu: hlgpu_t.TensorGpu, @layers: Array[GpuLayerWeights], @lm_head: hlgpu_t.GpuWeightBuffer?)
+    @freed = false
+  end
+
+  def destroy() -> Void
+    if @freed
+      return
+    end
+    @freed = true
+    for gl in @layers
+      gl.destroy()
+    end
+    lm = @lm_head
+    if lm != nil
+      lm.destroy()
+      @lm_head = nil
+    end
+    @gpu.destroy()
+  end
+end
+
+def upload_linear_to_gpu(gpu: hlgpu_t.TensorGpu, ls: hlm.LinearStorage, fallback_mode: I32) -> hlgpu_t.GpuWeightBuffer?
+  eff = fallback_mode
+  if ls.eff_mode >= 0
+    eff = ls.eff_mode
+  end
+  if eff == quant_f32 and ls.f32_data.len > 0
+    return gpu.upload_weights_f32(ls.f32_data.ptr, ls.rows, ls.cols)
+  elsif eff == quant_q8 and ls.q_data.len > 0 and (ls.cols & 31) == 0
+    return gpu.upload_weights_q8_0(ls.q_data.ptr, ls.rows, ls.cols)
+  elsif eff == quant_q4 and ls.q_data.len > 0 and (ls.cols & 31) == 0
+    return gpu.upload_weights_q4_0(ls.q_data.ptr, ls.rows, ls.cols)
+  end
+  nil
+end
+
+def try_attach_gpu(m: InferModel, strict: Bool) -> Result[Bool, String]
+  qm = m.weights.quant_mode
+  if qm != quant_f32 and qm != quant_q8 and qm != quant_q4
+    if strict
+      return Result[Bool, String].err("Vulkan GPU backend supports f32, q8_0, and q4_0 weights (pass -q q4_0, -q q8_0, or -q f32)")
+    end
+    return Result[Bool, String].ok(false)
+  end
+  gpu_opt = hlt.open_tensor_gpu(-1)
+  if gpu_opt == nil
+    if strict
+      return Result[Bool, String].err("Vulkan GPU device unavailable")
+    end
+    return Result[Bool, String].ok(false)
+  end
+  gpu = gpu_opt
+  glayers = Array[GpuLayerWeights].new()
+  for lw in m.weights.layers
+    glayers.push(GpuLayerWeights.new(
+      upload_linear_to_gpu(gpu, lw.wq, qm),
+      upload_linear_to_gpu(gpu, lw.wk, qm),
+      upload_linear_to_gpu(gpu, lw.wv, qm),
+      upload_linear_to_gpu(gpu, lw.wo, qm),
+      upload_linear_to_gpu(gpu, lw.w1, qm),
+      upload_linear_to_gpu(gpu, lw.w3, qm),
+      upload_linear_to_gpu(gpu, lw.w2, qm)
+    ))
+  end
+  lm = upload_linear_to_gpu(gpu, m.weights.lm_head, qm)
+  m.gpu_state = GpuModelState.new(gpu, glayers, lm)
+  Result[Bool, String].ok(true)
+end
+
+def run_linear_maybe_gpu(gs: GpuModelState?, gb: hlgpu_t.GpuWeightBuffer?, qpool: hlq.QuantPool, qm: I32, mat: hlm.LinearStorage, x: Ptr[F32], y: Ptr[F32]) -> Void
+  if gs != nil and gb != nil
+    if gs.gpu.gemv_resident(gb, x, y)
+      return
+    end
+  end
+  hlm.run_linear(qpool, qm, mat, x, y)
+end
+
 class InferModel
   weights: hlw.TransformerWeights
   tokenizer: hltok.BpeTokenizer
@@ -319,10 +596,31 @@ class InferModel
   has_qk_norm: Bool
   mapped: MmapRegion?
   model_dir: String
+  rope_scale_type: String
+  rope_scale_factor: F64
+  gpu_state: GpuModelState?
   freed: Bool
 
-  def initialize(@weights: hlw.TransformerWeights, @tokenizer: hltok.BpeTokenizer, @qk_norms: Slice[QkNormLayer], @has_qk_norm: Bool, @mapped: MmapRegion?, @model_dir: String)
+  def initialize(
+      @weights: hlw.TransformerWeights,
+      @tokenizer: hltok.BpeTokenizer,
+      @qk_norms: Slice[QkNormLayer],
+      @has_qk_norm: Bool,
+      @mapped: MmapRegion?,
+      @model_dir: String,
+      @rope_scale_type: String = "",
+      @rope_scale_factor: F64 = 1.0
+    )
+    @gpu_state = nil
     @freed = false
+  end
+
+  def device_label() -> String
+    gs = @gpu_state
+    if gs != nil
+      return "Vulkan (#{gs.gpu.device_name()})"
+    end
+    "CPU"
   end
 
   def free_mem() -> Void
@@ -330,6 +628,11 @@ class InferModel
       return
     end
     @freed = true
+    gs = @gpu_state
+    if gs != nil
+      gs.destroy()
+      @gpu_state = nil
+    end
     reg = @mapped
     if reg != nil
       Heap.free_slice(@qk_norms)
@@ -511,15 +814,86 @@ def open_hlmap(cache_path: String, meta: hlw.CheckpointMeta, tok: hltok.BpeToken
   end
 end
 
+struct PrefixPlan
+  cached_tokens: Usize
+  prefill_tokens: Usize
+end
+
+class ExtendedGenResult
+  text: String
+  token_ids: Array[Usize]
+  prompt_tokens: Usize
+  cached_tokens: Usize
+  prefill_tokens: Usize
+  generated_tokens: Usize
+  prefill_ms: F64
+  decode_ms: F64
+  tok_per_sec: F64
+  hit_eos: Bool
+  hit_stop: Bool
+  stop_reason: String
+
+  def initialize(
+      @text: String,
+      @token_ids: Array[Usize],
+      @prompt_tokens: Usize,
+      @cached_tokens: Usize,
+      @prefill_tokens: Usize,
+      @generated_tokens: Usize,
+      @prefill_ms: F64,
+      @decode_ms: F64,
+      @tok_per_sec: F64,
+      @hit_eos: Bool,
+      @hit_stop: Bool,
+      @stop_reason: String
+    )
+  end
+end
+
+def common_prefix_len(a: Array[Usize], b: Array[Usize]) -> Usize
+  n = a.len
+  if b.len < n
+    n = b.len
+  end
+  i: Usize = 0
+  while i < n and a[i] == b[i]
+    i += 1
+  end
+  i
+end
+
+# Rewind a TransformerSession to the longest common prefix with `prompt_ids`,
+# keeping at least 1 trailing prompt token to feed so logits are exact.
+def rewind_session_for_prefix(sess: hlsamp.TransformerSession, prompt_ids: Array[Usize]) -> PrefixPlan
+  common = common_prefix_len(sess.history, prompt_ids)
+  keep = common
+  if keep > sess.pos
+    keep = sess.pos
+  end
+  if keep >= prompt_ids.len and keep > 0
+    keep = prompt_ids.len - 1
+  end
+  sess.pos = keep
+  trimmed = Array[Usize].new()
+  i: Usize = 0
+  while i < keep
+    trimmed.push(sess.history[i])
+    i += 1
+  end
+  sess.history = trimmed
+  PrefixPlan { cached_tokens: keep, prefill_tokens: prompt_ids.len - keep }
+end
+
 def advance_token(m: InferModel, sess: hlsamp.TransformerSession, threads: I32, tok_id: Usize) -> Result[Bool, String]
-  if threads <= 1
-    if !forward_token_nogc(m.weights, m.qk_norms, tok_id, sess.pos, sess.k_cache.ptr, sess.v_cache.ptr, sess.logits.ptr)
+  use_gpu = m.gpu_state != nil
+  if !use_gpu and threads <= 1
+    if !forward_token_nogc(m.weights, m.qk_norms, tok_id, sess.pos, sess.k_cache.ptr, sess.v_cache.ptr, sess.logits.ptr, m.rope_scale_factor)
       return Result[Bool, String].err("KV cache limit reached")
     end
     sess.pos += 1
     sess.history.push(tok_id)
     return Result[Bool, String].ok(true)
-  elsif !m.has_qk_norm
+  elsif !use_gpu and !m.has_qk_norm and m.rope_scale_factor <= 1.0
     return sess.step_token(tok_id)
   end
   cfg = m.weights.cfg()
@@ -532,46 +906,107 @@ def advance_token(m: InferModel, sess: hlsamp.TransformerSession, threads: I32, 
   eps = cfg.rms_norm_eps.to_f32
   layer_kv = cfg.max_seq * kv_dim
   qm = m.weights.quant_mode
+  gs = m.gpu_state
   hlm.embed_token_into(m.weights.embed_tokens, tok_id, cfg.dim, sess.x.ptr)
   for l in 0..m.weights.layers.len
     lw = m.weights.layers[l]
     kp = &sess.k_cache.ptr[l * layer_kv + sess.pos * kv_dim]
     vp = &sess.v_cache.ptr[l * layer_kv + sess.pos * kv_dim]
     hlm.rmsnorm(sess.x.ptr, lw.attn_norm.ptr, sess.xb.ptr, cfg.dim, eps)
-    hlm.run_linear(sess.qpool, qm, lw.wq, sess.xb.ptr, sess.q_buf.ptr)
-    hlm.run_linear(sess.qpool, qm, lw.wk, sess.xb.ptr, kp)
-    hlm.run_linear(sess.qpool, qm, lw.wv, sess.xb.ptr, vp)
-    apply_attn_post(sess.q_buf.ptr, kp, vp, lw, m.qk_norms[l], cfg, hd, q_dim, kv_dim, sess.pos, eps)
+    if gs != nil
+      gl = gs.layers[l]
+      run_linear_maybe_gpu(gs, gl.wq, sess.qpool, qm, lw.wq, sess.xb.ptr, sess.q_buf.ptr)
+      run_linear_maybe_gpu(gs, gl.wk, sess.qpool, qm, lw.wk, sess.xb.ptr, kp)
+      run_linear_maybe_gpu(gs, gl.wv, sess.qpool, qm, lw.wv, sess.xb.ptr, vp)
+    else
+      hlm.run_linear(sess.qpool, qm, lw.wq, sess.xb.ptr, sess.q_buf.ptr)
+      hlm.run_linear(sess.qpool, qm, lw.wk, sess.xb.ptr, kp)
+      hlm.run_linear(sess.qpool, qm, lw.wv, sess.xb.ptr, vp)
+    end
+    apply_attn_post(sess.q_buf.ptr, kp, vp, lw, m.qk_norms[l], cfg, hd, q_dim, kv_dim, sess.pos, eps, m.rope_scale_factor)
     hlm.gqa_attention_decode(sess.q_buf.ptr, &sess.k_cache.ptr[l * layer_kv], &sess.v_cache.ptr[l * layer_kv], sess.xb.ptr, cfg.n_heads, cfg.n_kv_heads, hd, sess.pos + 1, sess.scores.ptr)
-    hlm.run_linear(sess.qpool, qm, lw.wo, sess.xb.ptr, sess.xb2.ptr)
+    if gs != nil
+      gl = gs.layers[l]
+      run_linear_maybe_gpu(gs, gl.wo, sess.qpool, qm, lw.wo, sess.xb.ptr, sess.xb2.ptr)
+    else
+      hlm.run_linear(sess.qpool, qm, lw.wo, sess.xb.ptr, sess.xb2.ptr)
+    end
     hlm.vec_add_inplace(sess.x.ptr, sess.xb2.ptr, cfg.dim)
     hlm.rmsnorm(sess.x.ptr, lw.ffn_norm.ptr, sess.xb.ptr, cfg.dim, eps)
-    hlm.run_linear(sess.qpool, qm, lw.w1, sess.xb.ptr, sess.hb.ptr)
-    hlm.run_linear(sess.qpool, qm, lw.w3, sess.xb.ptr, sess.hb2.ptr)
+    if gs != nil
+      gl = gs.layers[l]
+      run_linear_maybe_gpu(gs, gl.w1, sess.qpool, qm, lw.w1, sess.xb.ptr, sess.hb.ptr)
+      run_linear_maybe_gpu(gs, gl.w3, sess.qpool, qm, lw.w3, sess.xb.ptr, sess.hb2.ptr)
+    else
+      hlm.run_linear(sess.qpool, qm, lw.w1, sess.xb.ptr, sess.hb.ptr)
+      hlm.run_linear(sess.qpool, qm, lw.w3, sess.xb.ptr, sess.hb2.ptr)
+    end
     hlm.swiglu_inplace(sess.hb.ptr, sess.hb2.ptr, cfg.hidden_dim)
-    hlm.run_linear(sess.qpool, qm, lw.w2, sess.hb.ptr, sess.xb2.ptr)
+    if gs != nil
+      gl = gs.layers[l]
+      run_linear_maybe_gpu(gs, gl.w2, sess.qpool, qm, lw.w2, sess.hb.ptr, sess.xb2.ptr)
+    else
+      hlm.run_linear(sess.qpool, qm, lw.w2, sess.hb.ptr, sess.xb2.ptr)
+    end
     hlm.vec_add_inplace(sess.x.ptr, sess.xb2.ptr, cfg.dim)
   end
   hlm.rmsnorm(sess.x.ptr, m.weights.out_norm.ptr, sess.xb.ptr, cfg.dim, eps)
-  hlm.run_linear(sess.qpool, qm, m.weights.lm_head, sess.xb.ptr, sess.logits.ptr)
+  if gs != nil
+    run_linear_maybe_gpu(gs, gs.lm_head, sess.qpool, qm, m.weights.lm_head, sess.xb.ptr, sess.logits.ptr)
+  else
+    hlm.run_linear(sess.qpool, qm, m.weights.lm_head, sess.xb.ptr, sess.logits.ptr)
+  end
   sess.pos += 1
   sess.history.push(tok_id)
   Result[Bool, String].ok(true)
 end
 
-def generate_stream(m: InferModel, sess: hlsamp.TransformerSession, threads: I32, prompt_ids: Array[Usize], max_new_tokens: Usize, sampler: hlsamp.SamplerConfig, on_piece: Fn(String) -> Bool) -> Result[hlsamp.GenerationResult, String]
-  if prompt_ids.len == 0 or prompt_ids.len > sess.remaining_ctx()
-    return Result[hlsamp.GenerationResult, String].err("invalid prompt length (#{prompt_ids.len})")
+def generate_stream_ex(
+    m: InferModel,
+    sess: hlsamp.TransformerSession,
+    threads: I32,
+    prompt_ids: Array[Usize],
+    max_new_tokens: Usize,
+    sampler: hlsamp.SamplerConfig,
+    stops: Array[String],
+    reuse_prefix: Bool,
+    on_piece: Fn(String) -> Bool
+  ) -> Result[ExtendedGenResult, String]
+  if prompt_ids.len == 0
+    return Result[ExtendedGenResult, String].err("invalid prompt length (0)")
   end
+  cached_toks: Usize = 0
+  start_idx: Usize = 0
+  if reuse_prefix
+    if prompt_ids.len > m.weights.cfg().max_seq
+      return Result[ExtendedGenResult, String].err("prompt length (#{prompt_ids.len}) exceeds context window (#{m.weights.cfg().max_seq})")
+    end
+    plan = rewind_session_for_prefix(sess, prompt_ids)
+    cached_toks = plan.cached_tokens
+    start_idx = plan.cached_tokens
+  else
+    if prompt_ids.len > sess.remaining_ctx()
+      return Result[ExtendedGenResult, String].err("invalid prompt length (#{prompt_ids.len})")
+    end
+  end
+
   rng = hlsamp.RngState.new(sampler.seed)
   t0 = time.monotonic_ns()
-  for pid in prompt_ids
-    _ = advance_token(m, sess, threads, pid)?
+  pi = start_idx
+  while pi < prompt_ids.len
+    _ = advance_token(m, sess, threads, prompt_ids[pi])?
+    pi += 1
   end
   prefill_ms = (time.monotonic_ns() - t0).to_f64 / 1000000.0
+  prefill_toks = prompt_ids.len - start_idx
+
   gen_ids = Array[Usize].new()
   sdec = hltok.StreamingDecoder.new(m.tokenizer, true)
+  sfilt = chat_template.StopFilter.new(stops)
+  emitted_parts = Array[String].new()
   hit_eos = false
+  hit_stop = false
+  aborted = false
   t_dec0 = time.monotonic_ns()
   for _step in 0..max_new_tokens
     nxt = sess.sample_next(sampler, rng)
@@ -581,21 +1016,79 @@ def generate_stream(m: InferModel, sess: hlsamp.TransformerSession, threads: I32
     end
     gen_ids.push(nxt)
     piece = sdec.push_token(nxt)
-    if (piece.len > 0 and !on_piece(piece)) or sess.remaining_ctx() == 0
+    if piece.len > 0
+      out_piece = sfilt.push(piece)
+      if out_piece.len > 0
+        emitted_parts.push(out_piece)
+        if !on_piece(out_piece)
+          aborted = true
+          break
+        end
+      end
+      if sfilt.matched
+        hit_stop = true
+        break
+      end
+    end
+    if sess.remaining_ctx() == 0
       break
     end
     _ = advance_token(m, sess, threads, nxt)?
   end
-  tail = sdec.flush()
-  if tail.len > 0
-    _ = on_piece(tail)
+  if !aborted and !hit_stop
+    tail = sdec.flush()
+    if tail.len > 0
+      out_tail = sfilt.push(tail)
+      if out_tail.len > 0
+        emitted_parts.push(out_tail)
+        _ = on_piece(out_tail)
+      end
+      if sfilt.matched
+        hit_stop = true
+      end
+    end
+    rem = sfilt.flush()
+    if rem.len > 0
+      emitted_parts.push(rem)
+      _ = on_piece(rem)
+    end
   end
   dec_ns = time.monotonic_ns() - t_dec0
   tps = 0.0
   if dec_ns > 0 and gen_ids.len > 0
     tps = gen_ids.len.to_f64 / (dec_ns.to_f64 / 1000000000.0)
   end
-  Result[hlsamp.GenerationResult, String].ok(hlsamp.GenerationResult.new(m.tokenizer.decode(gen_ids, true), gen_ids, prompt_ids.len, gen_ids.len, prefill_ms, dec_ns.to_f64 / 1000000.0, tps, hit_eos))
+  s_reason = "length"
+  if hit_eos or hit_stop
+    s_reason = "stop"
+  end
+  full_text = str.join(emitted_parts, "")
+  if !sfilt.has_stops() and !aborted
+    full_text = m.tokenizer.decode(gen_ids, true)
+  end
+  Result[ExtendedGenResult, String].ok(
+    ExtendedGenResult.new(
+      full_text,
+      gen_ids,
+      prompt_ids.len,
+      cached_toks,
+      prefill_toks,
+      gen_ids.len,
+      prefill_ms,
+      dec_ns.to_f64 / 1000000.0,
+      tps,
+      hit_eos,
+      hit_stop,
+      s_reason
+    )
+  )
+end
+
+def generate_stream(m: InferModel, sess: hlsamp.TransformerSession, threads: I32, prompt_ids: Array[Usize], max_new_tokens: Usize, sampler: hlsamp.SamplerConfig, on_piece: Fn(String) -> Bool) -> Result[hlsamp.GenerationResult, String]
+  res = generate_stream_ex(m, sess, threads, prompt_ids, max_new_tokens, sampler, Array[String].new(), false, on_piece)?
+  Result[hlsamp.GenerationResult, String].ok(
+    hlsamp.GenerationResult.new(res.text, res.token_ids, res.prompt_tokens, res.generated_tokens, res.prefill_ms, res.decode_ms, res.tok_per_sec, res.hit_eos)
+  )
 end
 
 def build_chat_turn(m: InferModel, sys_prompt: String, user_prompt: String, first_turn: Bool, no_think: Bool) -> String
@@ -827,17 +1320,37 @@ def load_model(spec_or_path: String, quant_mode: I32 = quant_q4k_rep, threads: I
     mdir = path.dirname(target)
   end
   tok = hlt.load_tokenizer_json(path.join(mdir, "tokenizer.json"))?
-  meta = hlt.load_config_json(path.join(mdir, "config.json"), max_ctx)?
+  cfg_path = path.join(mdir, "config.json")
+  rs = parse_rope_scaling(cfg_path)
+  meta = hlt.load_config_json(cfg_path, max_ctx)?
+  if max_ctx > meta.cfg.max_seq and rs.factor > 1.0
+    scaled_cap = (meta.cfg.max_seq.to_f64 * rs.factor).to_usize
+    if max_ctx < scaled_cap
+      meta.cfg.max_seq = max_ctx
+    else
+      meta.cfg.max_seq = scaled_cap
+    end
+  end
   fp = shard_fingerprint(target)
   qmap_path = path.join(mdir, "model.#{str.to_lower(quant_mode_name(quant_mode))}.hlmap")
   if use_cache and fs.exists(qmap_path)
     match open_hlmap(qmap_path, meta, tok, quant_mode, fp, mdir)
     when .ok(cached_m)
+      cached_m.rope_scale_type = rs.scale_type
+      cached_m.rope_scale_factor = rs.factor
       return Result[InferModel, String].ok(cached_m)
     when .err(_)
     end
   end
   w = hlt.load_transformer_weights(target, quant_mode, nw, max_ctx)?
+  if max_ctx > w.meta.cfg.max_seq and rs.factor > 1.0
+    scaled_cap = (w.meta.cfg.max_seq.to_f64 * rs.factor).to_usize
+    if max_ctx < scaled_cap
+      w.meta.cfg.max_seq = max_ctx
+    else
+      w.meta.cfg.max_seq = scaled_cap
+    end
+  end
   empty_f = bitcast[Slice[F32]](RawSpan { ptr: w.out_norm.ptr.as_ptr[Void](), len: 0 })
   match load_optional_qk_norms(target, w.layers.len, w.cfg().head_dim(), empty_f)
   when .err(e)
@@ -851,12 +1364,49 @@ def load_model(spec_or_path: String, quant_mode: I32 = quant_q4k_rep, threads: I
         break
       end
     end
-    m = InferModel.new(w, tok, qkn, has_qk, nil, mdir)
+    m = InferModel.new(w, tok, qkn, has_qk, nil, mdir, rs.scale_type, rs.factor)
     if use_cache and fp > 0
       _ = save_hlmap(qmap_path, m, fp)
     end
     return Result[InferModel, String].ok(m)
   end
+end
+
+def make_gen_backend(m: InferModel, sess: hlsamp.TransformerSession, threads: I32, model_id: String, alias_id: String) -> chat_template.GenBackend
+  chat_template.GenBackend.new(
+    model_id,
+    alias_id,
+    m.weights.meta.arch_name,
+    quant_mode_name(m.weights.quant_mode),
+    m.weights.cfg().max_seq,
+    fn(messages: Array[chat_template.ChatMessage], tdefs: Array[chat_template.ToolDef], params: chat_template.GenParams, on_piece: Fn(String) -> Bool) -> Result[chat_template.GenOutcome, String] do
+      prompt_str = chat_template.format_chat_messages(m.weights.meta.arch_name, m.tokenizer, messages, tdefs, params.no_think)
+      pids = m.tokenizer.encode(prompt_str, false)
+      if pids.len == 0
+        return Result[chat_template.GenOutcome, String].err("encoded prompt is empty")
+      end
+      sampler = hlt.new_sampler_config(params.temperature, params.top_k, params.top_p, 0.0, 1.05, 64, params.seed)
+      gres = generate_stream_ex(m, sess, threads, pids, params.max_tokens, sampler, params.stops, true, on_piece)?
+      Result[chat_template.GenOutcome, String].ok(
+        chat_template.GenOutcome.new(
+          gres.text,
+          gres.prompt_tokens,
+          gres.cached_tokens,
+          gres.prefill_tokens,
+          gres.generated_tokens,
+          gres.prefill_ms,
+          gres.decode_ms,
+          gres.tok_per_sec,
+          gres.stop_reason,
+          sess.pos,
+          m.weights.cfg().max_seq
+        )
+      )
+    end,
+    fn() -> Void do
+      sess.reset()
+    end
+  )
 end
 
 # --- CLI & Streaming ANSI TUI ---
@@ -933,7 +1483,7 @@ def cli_run(cmd: String, start_idx: Usize, ap: args.ArgParser) -> Result[I32, St
     return Result[I32, String].ok(0)
   end
   if ap.positionals.len == 0
-    return Result[I32, String].err("usage: hlinfer [chat|run|pull] <model|dir> [prompt] [options]")
+    return Result[I32, String].err("usage: hlinfer [chat|run|serve|agent|pull] <model|dir> [prompt] [options]")
   end
   spec = ap.positionals[0]
   if cmd == "pull"
@@ -941,16 +1491,95 @@ def cli_run(cmd: String, start_idx: Usize, ap: args.ArgParser) -> Result[I32, St
     puts("Ready: #{dir}")
     return Result[I32, String].ok(0)
   end
-  qmode = parse_quant_mode(opt2(ap, "quant", "q", "q4"))?
-  max_tokens = (str.parse_u64(opt2(ap, "max-tokens", "n", "512")) ?? 512).to_usize
-  max_ctx = (str.parse_u64(opt2(ap, "ctx", "c", "4096")) ?? 4096).to_usize
+
+  dev_mode = parse_device_mode(ap.get_opt_or("device", "cpu"))?
+  q_raw = opt2(ap, "quant", "q", "")
+  qmode: I32 = quant_q4k_rep
+  if q_raw.len > 0
+    qmode = parse_quant_mode(q_raw)?
+  elsif dev_mode == device_gpu
+    qmode = quant_q4
+  end
+
+  is_agent_or_serve = (cmd == "serve" or cmd == "agent")
+  default_ctx_str = "4096"
+  default_max_tok_str = "512"
+  default_temp_str = "0.6"
+  if is_agent_or_serve
+    default_ctx_str = "8192"
+    default_max_tok_str = "2048"
+  end
+  if cmd == "agent"
+    default_temp_str = "0.2"
+  end
+
+  max_tokens = (str.parse_u64(opt2(ap, "max-tokens", "n", default_max_tok_str)) ?? 512).to_usize
+  max_ctx = (str.parse_u64(opt2(ap, "ctx", "c", default_ctx_str)) ?? 4096).to_usize
   m = load_model(spec, qmode, threads, max_ctx, true, true)?
   defer m.free_mem()
-  sampler = hlt.new_sampler_config(c_strtod(opt2(ap, "temp", "t", "0.6").cstr, nil), (str.parse_u64(ap.get_opt_or("top-k", "40")) ?? 40).to_usize, c_strtod(ap.get_opt_or("top-p", "0.9").cstr, nil), 0.0, 1.05, 64, str.parse_u64(ap.get_opt_or("seed", "0")) ?? 0)
-  sys_p = opt2(ap, "system", "s", "You are a concise, accurate coding assistant.")
+
+  if dev_mode == device_gpu or dev_mode == device_auto
+    attached = try_attach_gpu(m, dev_mode == device_gpu)?
+    if attached
+      eputs("Using device: #{m.device_label()}")
+    end
+  end
+
+  temp_val = c_strtod(opt2(ap, "temp", "t", default_temp_str).cstr, nil)
+  top_k_val = (str.parse_u64(ap.get_opt_or("top-k", "40")) ?? 40).to_usize
+  top_p_val = c_strtod(ap.get_opt_or("top-p", "0.9").cstr, nil)
+  seed_val = str.parse_u64(ap.get_opt_or("seed", "0")) ?? 0
   no_think = ap.has_flag("no-think")
+  no_color = ap.has_flag("no-color") or (env.get("NO_COLOR") != nil)
+
+  if cmd == "serve"
+    host = ap.get_opt_or("host", "127.0.0.1")
+    port_u64 = str.parse_u64(ap.get_opt_or("port", "8080")) ?? 8080
+    if port_u64 > 65535
+      return Result[I32, String].err("invalid port '#{port_u64}'")
+    end
+    api_key = ap.get_opt_or("api-key", "")
+    sess = hlt.new_transformer_session(m.weights, threads)
+    defer sess.free_mem()
+    resolved_id = resolve_hf_repo(spec)
+    alias_id = ""
+    if resolved_id != spec and !fs.exists(spec)
+      alias_id = spec
+    end
+    backend = make_gen_backend(m, sess, threads, resolved_id, alias_id)
+    scfg = server.ServerConfig.new(host, port_u64.to_u16, api_key, temp_val, top_p_val, top_k_val, max_tokens, no_think, 0, false)
+    return server.serve_http(backend, scfg)
+  end
+
+  if cmd == "agent"
+    cwd = ap.get_opt_or("cwd", env.cwd())
+    if cwd.len == 0
+      cwd = "."
+    end
+    app_mode = tools.parse_approval_mode(ap.get_opt_or("approval", "ask"))?
+    max_steps = (str.parse_u64(ap.get_opt_or("max-steps", "24")) ?? 24).to_usize
+    if max_steps == 0
+      max_steps = 1
+    end
+    extra_sys = opt2(ap, "system", "s", "")
+    sess = hlt.new_transformer_session(m.weights, threads)
+    defer sess.free_mem()
+    backend = make_gen_backend(m, sess, threads, resolve_hf_repo(spec), spec)
+    acfg = agent.AgentConfig.new(cwd, app_mode, max_steps, max_tokens, temp_val, top_p_val, top_k_val, seed_val, no_think, no_color, extra_sys, false)
+    if ap.positionals.len >= 2
+      prm = Array[String].new()
+      for pi in 1..ap.positionals.len
+        prm.push(ap.positionals[pi])
+      end
+      return agent.run_agent_oneshot(backend, str.join(prm, " "), acfg)
+    end
+    return Result[I32, String].ok(agent.run_agent_interactive(backend, acfg))
+  end
+
+  sampler = hlt.new_sampler_config(temp_val, top_k_val, top_p_val, 0.0, 1.05, 64, seed_val)
+  sys_p = opt2(ap, "system", "s", "You are a concise, accurate coding assistant.")
   if (cmd == "chat" or start_idx == 1) and ap.positionals.len < 2
-    return Result[I32, String].ok(run_interactive_tui(m, sys_p, threads, max_tokens, sampler, no_think, ap.has_flag("no-color") or (env.get("NO_COLOR") != nil)))
+    return Result[I32, String].ok(run_interactive_tui(m, sys_p, threads, max_tokens, sampler, no_think, no_color))
   end
   prm = Array[String].new()
   for pi in 1..ap.positionals.len
@@ -970,7 +1599,12 @@ end
 
 def cli_main(argv: Array[String]) -> I32
   if argv.len < 2 or argv[1] == "-h" or argv[1] == "--help" or argv[1] == "help"
-    puts("hlinfer #{version} — Local LLM runner & HF safetensors engine in H\nUsage: hlinfer <chat|run|pull|list|rm|bench> [model|dir] [prompt] [-q q4|q8|f32] [-n N] [-c N] [-t F] [-T N] [--no-think]")
+    puts("hlinfer #{version} — Local LLM runner, OpenAI/Codex API server, and coding agent in H")
+    puts("Usage:")
+    puts("  hlinfer <chat|run> <model|dir> [prompt] [-q q4|q8|f32] [-n N] [-c N] [-t F] [-T N] [--device cpu|gpu|auto] [--no-think]")
+    puts("  hlinfer serve <model|dir> [--host 127.0.0.1] [--port 8080] [-c 8192] [-q q4|q8|f32] [-T N] [--api-key K] [--no-think]")
+    puts("  hlinfer agent <model|dir> [prompt] [--cwd DIR] [--approval ask|auto|read-only] [--max-steps 24] [-c 8192] [--no-think]")
+    puts("  hlinfer <pull|list|aliases|rm|bench> [args...]")
     return 0
   end
   cmd = argv[1]
@@ -1007,7 +1641,7 @@ def cli_main(argv: Array[String]) -> I32
     return 0
   end
   start_idx: Usize = 2
-  if cmd != "chat" and cmd != "run" and cmd != "pull" and cmd != "bench"
+  if cmd != "chat" and cmd != "run" and cmd != "pull" and cmd != "bench" and cmd != "serve" and cmd != "agent"
     start_idx = 1
   end
   ap = args.ArgParser.new()
@@ -1015,7 +1649,7 @@ def cli_main(argv: Array[String]) -> I32
   for fl in ["no-think", "no-color", "force"]
     ap.register_flag(fl)
   end
-  for op in ["q", "quant", "n", "max-tokens", "c", "ctx", "t", "temp", "T", "threads", "s", "system", "top-p", "top-k", "seed"]
+  for op in ["q", "quant", "n", "max-tokens", "c", "ctx", "t", "temp", "T", "threads", "s", "system", "top-p", "top-k", "seed", "host", "port", "api-key", "cwd", "approval", "max-steps", "device"]
     ap.register_opt(op)
   end
   ap.parse(argv, start_idx)

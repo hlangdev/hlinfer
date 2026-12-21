@@ -1,9 +1,9 @@
-.TH HLINFER 1 "December 2026" "hlinfer 0.1.0" "User Commands"
+.TH HLINFER 1 "December 2026" "hlinfer 0.2.0" "User Commands"
 .SH NAME
-hlinfer \- standalone local LLM runner and Hugging Face safetensors inference engine in H
+hlinfer \- standalone local LLM runner, OpenAI/Codex API server, and coding agent in H
 .SH SYNOPSIS
 .B hlinfer
-.RI < chat | run | pull | list | aliases | rm | bench >
+.RI < chat | run | serve | agent | pull | list | aliases | rm | bench >
 .RI [ model | dir ]
 .RI [ prompt ]
 .RI [ options ]
@@ -24,8 +24,7 @@ caches repacked weights in a 64-byte-aligned
 .I .hlmap
 file for zero-copy read-only
 .BR mmap (2)
-startup, and runs streaming token generation on CPU in a single self-contained H source file
-.RI ( src/hlinfer.hln ).
+startup, and runs streaming token generation with KV-cache prefix reuse across consecutive turns.
 .PP
 Single-thread decoding runs under
 .B @[nogc]
@@ -33,11 +32,22 @@ using lexical
 .B with_arena
 scratch buffers so per-token generation allocates no GC heap memory. Multi-threaded execution dispatches GEMV through
 .BR QuantPool ,
-and supports Qwen3 per-head
+supports Qwen3 per-head
 .I q_norm
 and
 .I k_norm
-weights, GQA, split-half NeoX and standard RoPE, optional QKV biases, and SwiGLU FFN layers.
+weights, GQA, split-half NeoX and standard RoPE (including
+.I rope_scaling
+from
+.IR config.json ),
+optional QKV biases, SwiGLU FFN layers, and optional Vulkan compute dispatch via
+.B --device
+for
+.BR f32 ,
+.BR q8_0 ,
+and
+.B q4_0
+weights.
 .SH COMMANDS
 .TP
 .B chat \fImodel|dir\fR
@@ -53,6 +63,36 @@ and
 .TP
 .B run \fImodel|dir\fR \fIprompt...\fR
 Stream a single prompt response to stdout and print timing statistics to stderr.
+.TP
+.B serve \fImodel|dir\fR
+Start an OpenAI and Codex CLI compatible HTTP/1.1 API server exposing
+.BR "GET /health" ,
+.BR "GET /v1/models" ,
+.BR "POST /v1/chat/completions" ,
+and
+.B "POST /v1/responses"
+with JSON and Server-Sent Events streaming, tool calling,
+.I <think>
+reasoning extraction, and KV-cache prefix reuse.
+.TP
+.B agent \fImodel|dir\fR \fI[prompt...]\fR
+Launch the built-in local coding agent in interactive mode, or run a single multi-step task to completion when
+.I prompt
+is provided. Provides workspace-confined tools
+.RB ( read_file ,
+.BR write_file ,
+.BR edit_file ,
+.BR list_dir ,
+.BR find_files ,
+.BR grep_search ,
+.BR run_command )
+with approval controls. Interactive slash commands:
+.BR /reset ,
+.BR /compact ,
+.BR "/approval <ask|auto|read-only>" ,
+.BR /think ,
+and
+.BR /quit .
 .TP
 .B pull \fIalias|owner/repo\fR
 Download \fIconfig.json\fR, \fItokenizer.json\fR, optional \fImodel.safetensors.index.json\fR, and \fI.safetensors\fR shards from Hugging Face into the local model cache. Pass \fB--force\fR to re-download cached files.
@@ -76,14 +116,17 @@ Print version and exit.
 .BR \-q ", " \-\-quant " " \fImode\fR
 Weight format: \fBq4\fR (default, repacked Q4_K), \fBq8\fR (repacked Q8_K), \fBq4_0\fR, \fBq8_0\fR, or \fBf32\fR (\fBfp32\fR).
 .TP
+.BR \-\-device " " \fIcpu|gpu|auto\fR
+Compute device selection (default: \fBcpu\fR). \fBgpu\fR uses Vulkan via \fBhltensor/gpu\fR for \fBq4_0\fR, \fBq8_0\fR, or \fBf32\fR weights; \fBauto\fR uses Vulkan when available and compatible, otherwise falls back to CPU.
+.TP
 .BR \-n ", " \-\-max\-tokens " " \fIN\fR
-Maximum generated tokens per response (default: 512).
+Maximum generated tokens per response (default: 512 for \fBchat\fR/\fBrun\fR, 2048 for \fBserve\fR/\fBagent\fR).
 .TP
 .BR \-c ", " \-\-ctx " " \fIN\fR
-Maximum KV-cache sequence length (default: 4096).
+Maximum KV-cache sequence length (default: 4096 for \fBchat\fR/\fBrun\fR, 8192 for \fBserve\fR/\fBagent\fR).
 .TP
 .BR \-t ", " \-\-temp " " \fIF\fR
-Sampling temperature (default: 0.6; set 0 for greedy decoding).
+Sampling temperature (default: 0.6 for \fBchat\fR/\fBrun\fR/\fBserve\fR, 0.2 for \fBagent\fR; set 0 for greedy decoding).
 .TP
 .BR \-\-top\-k " " \fIK\fR
 Top-K candidate cutoff (default: 40).
@@ -98,13 +141,31 @@ RNG seed (default: 0).
 Worker thread count (default: detected logical CPUs, clamped 1..32). Set \fB\-T 1\fR to run on the strict \fB@[nogc]\fR single-thread path.
 .TP
 .BR \-s ", " \-\-system " " \fItext\fR
-System prompt text for initial chat turn.
+System prompt text (or additional instructions for \fBagent\fR).
+.TP
+.BR \-\-host " " \fIaddr\fR
+Bind address for \fBserve\fR (default: 127.0.0.1).
+.TP
+.BR \-\-port " " \fIN\fR
+TCP listen port for \fBserve\fR (default: 8080).
+.TP
+.BR \-\-api\-key " " \fIkey\fR
+Require \fBAuthorization: Bearer <key>\fR on \fB/v1/*\fR requests in \fBserve\fR mode.
+.TP
+.BR \-\-cwd " " \fIdir\fR
+Workspace root directory for \fBagent\fR (default: current working directory).
+.TP
+.BR \-\-approval " " \fIask|auto|read-only\fR
+Tool execution approval policy for \fBagent\fR (default: \fBask\fR).
+.TP
+.BR \-\-max\-steps " " \fIN\fR
+Maximum tool-calling steps per agent turn (default: 24).
 .TP
 .B \-\-no\-think
 Append \fI/no_think\fR on Qwen3 models to suppress reasoning traces.
 .TP
 .B \-\-no\-color
-Disable ANSI styling in interactive chat mode.
+Disable ANSI styling in interactive chat and agent modes.
 .TP
 .B \-\-force
 Force re-downloading files during \fBpull\fR.
@@ -113,9 +174,16 @@ Built-in shorthand model aliases include
 .BR qwen3:0.6b ,
 .BR qwen3:1.7b ,
 .BR qwen3:4b ,
+.BR qwen3:8b ,
+.BR qwen3:14b ,
+.BR qwen3:32b ,
 .BR qwen2.5-coder:0.5b ,
 .BR qwen2.5-coder:1.5b ,
 .BR qwen2.5-coder:3b ,
+.BR qwen2.5-coder:7b ,
+.BR qwen2.5-coder:14b ,
+.BR deepseek-r1:7b ,
+.BR deepseek-r1:14b ,
 .BR smollm2:135m ,
 .BR smollm2:360m ,
 .BR smollm2:1.7b ,
@@ -138,7 +206,7 @@ Override Hugging Face base URL (default: \fIhttps://huggingface.co\fR).
 Optional Bearer token sent on initial Hugging Face Hub requests (stripped across cross-host CDN redirects).
 .TP
 .B NO_COLOR
-Disables ANSI colors in interactive chat when set.
+Disables ANSI colors in interactive chat and agent modes when set.
 .SH FILES
 .TP
 .I ~/.cache/hlinfer/models/<owner>--<repo>/

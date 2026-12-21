@@ -1,0 +1,377 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+# Built-in local coding agent loop and interactive/one-shot TUI.
+
+import "std/fs" as fs
+import "std/io" as io
+import "std/result" as result
+import "std/str" as str
+import chat_template
+import tools
+
+class AgentConfig
+  cwd: String
+  approval_mode: I32
+  max_steps: Usize
+  max_tokens: Usize
+  temperature: F64
+  top_p: F64
+  top_k: Usize
+  seed: U64
+  no_think: Bool
+  no_color: Bool
+  extra_system: String
+  quiet: Bool
+
+  def initialize(
+      @cwd: String,
+      @approval_mode: I32 = 0,
+      @max_steps: Usize = 24,
+      @max_tokens: Usize = 2048,
+      @temperature: F64 = 0.2,
+      @top_p: F64 = 0.9,
+      @top_k: Usize = 40,
+      @seed: U64 = 0,
+      @no_think: Bool = false,
+      @no_color: Bool = false,
+      @extra_system: String = "",
+      @quiet: Bool = false
+    )
+  end
+end
+
+class AgentTurnResult
+  final_text: String
+  steps_used: Usize
+  tool_calls_executed: Usize
+  total_generated_tokens: Usize
+  last_cached_tokens: Usize
+  last_prompt_tokens: Usize
+  hit_step_limit: Bool
+
+  def initialize(
+      @final_text: String,
+      @steps_used: Usize,
+      @tool_calls_executed: Usize,
+      @total_generated_tokens: Usize,
+      @last_cached_tokens: Usize,
+      @last_prompt_tokens: Usize,
+      @hit_step_limit: Bool
+    )
+  end
+end
+
+def agent_ansi(no_color: Bool, code: String) -> String
+  if no_color
+    return ""
+  end
+  "#{[27.to_u8].as_slice.to_string}[#{code}m"
+end
+
+# Trim old tool outputs while preserving the system prompt and recent turns.
+def compact_agent_messages(messages: Array[chat_template.ChatMessage], keep_recent: Usize = 6) -> Usize
+  if messages.len <= keep_recent + 1
+    return 0
+  end
+  cutoff = messages.len - keep_recent
+  compacted: Usize = 0
+  i: Usize = 1
+  while i < cutoff
+    m = messages[i]
+    if m.role == "tool" and m.content.len > 240
+      head = m.content.slice(0, 180).to_string
+      m.content = "#{head}\n... [compacted prior tool output (#{m.content.len} bytes)]"
+      compacted += 1
+    elsif m.role == "assistant" and m.content.len > 600
+      m.content = "#{m.content.slice(0, 400).to_string}\n... [compacted]"
+      compacted += 1
+    end
+    i += 1
+  end
+  compacted
+end
+
+class AgentStreamState
+  in_tool_tag: Bool
+  vis_buf: String
+
+  def initialize()
+    @in_tool_tag = false
+    @vis_buf = ""
+  end
+end
+
+def run_agent_turn(
+    backend: chat_template.GenBackend,
+    ws: tools.ToolWorkspace,
+    messages: Array[chat_template.ChatMessage],
+    user_prompt: String,
+    cfg: AgentConfig,
+    ask_fn: Fn(String, String) -> String,
+    on_text: Fn(String) -> Void
+  ) -> Result[AgentTurnResult, String]
+  if messages.len == 0
+    sys_txt = tools.build_workspace_system_prompt(ws.root, cfg.extra_system)
+    messages.push(chat_template.ChatMessage.new("system", sys_txt))
+  end
+  messages.push(chat_template.ChatMessage.new("user", user_prompt))
+
+  tool_defs = tools.coding_agent_tools()
+  c_d = agent_ansi(cfg.no_color, "2")
+  c_y = agent_ansi(cfg.no_color, "33")
+  c_g = agent_ansi(cfg.no_color, "32")
+  c_r = agent_ansi(cfg.no_color, "0")
+  c_red = agent_ansi(cfg.no_color, "31")
+
+  steps: Usize = 0
+  exec_count: Usize = 0
+  tot_gen: Usize = 0
+  last_cached: Usize = 0
+  last_prompt: Usize = 0
+  last_final = ""
+
+  while steps < cfg.max_steps
+    steps += 1
+    params = chat_template.GenParams.new(
+      cfg.temperature,
+      cfg.top_p,
+      cfg.top_k,
+      cfg.max_tokens,
+      cfg.seed,
+      Array[String].new(),
+      cfg.no_think
+    )
+
+    think_p = chat_template.ThinkStreamParser.new()
+    ss = AgentStreamState.new()
+
+    out = match backend.generate(messages, tool_defs, params, fn(piece: String) -> Bool do
+      if cfg.quiet
+        return true
+      end
+      td = think_p.push(piece)
+      if td.reasoning.len > 0
+        on_text("#{c_d}#{td.reasoning}#{c_r}")
+      end
+      if td.content.len > 0 and !ss.in_tool_tag
+        ss.vis_buf = ss.vis_buf + td.content
+        op = chat_template.index_of_from(ss.vis_buf, "<tool_call>", 0)
+        if op != nil
+          if op > 0
+            on_text(ss.vis_buf.slice(0, op).to_string)
+          end
+          ss.in_tool_tag = true
+          ss.vis_buf = ""
+        else
+          hold = chat_template.partial_suffix_len(ss.vis_buf, "<tool_call>")
+          emit_len = ss.vis_buf.len - hold
+          if emit_len > 0
+            on_text(ss.vis_buf.slice(0, emit_len).to_string)
+            ss.vis_buf = ss.vis_buf.slice(emit_len, ss.vis_buf.len).to_string
+          end
+        end
+      end
+      true
+    end)
+    when .ok(o)
+      o
+    when .err(e)
+      if str.contains(e, "exceeds") or str.contains(e, "KV cache") or str.contains(e, "invalid prompt length")
+        comp = compact_agent_messages(messages, 4)
+        if comp > 0
+          next
+        end
+      end
+      return Result[AgentTurnResult, String].err(e)
+    end
+
+    if !cfg.quiet
+      td_end = think_p.flush()
+      if td_end.reasoning.len > 0
+        on_text("#{c_d}#{td_end.reasoning}#{c_r}")
+      end
+      if td_end.content.len > 0 and !ss.in_tool_tag
+        ss.vis_buf = ss.vis_buf + td_end.content
+      end
+      if ss.vis_buf.len > 0 and !ss.in_tool_tag
+        on_text(ss.vis_buf)
+      end
+      on_text("\n")
+    end
+
+    tot_gen += out.generated_tokens
+    last_cached = out.cached_tokens
+    last_prompt = out.prompt_tokens
+
+    parsed = chat_template.parse_tool_calls(out.text, "call_")
+    messages.push(chat_template.ChatMessage.new("assistant", parsed.content, "", "", parsed.tool_calls))
+    last_final = parsed.content
+
+    if parsed.tool_calls.len == 0
+      return Result[AgentTurnResult, String].ok(
+        AgentTurnResult.new(last_final, steps, exec_count, tot_gen, last_cached, last_prompt, false)
+      )
+    end
+
+    for tc in parsed.tool_calls
+      if !cfg.quiet
+        on_text("#{c_y}[tool #{steps}] #{tc.name}#{c_r} #{c_d}#{tc.arguments}#{c_r}\n")
+      end
+      tres = tools.execute_tool_call(ws, tc, ask_fn)
+      exec_count += 1
+      if !cfg.quiet
+        if tres.diff_preview.len > 0
+          on_text("#{c_d}#{tres.diff_preview}#{c_r}\n")
+        elsif tres.denied
+          on_text("#{c_red}[denied] #{tres.output}#{c_r}\n")
+        elsif !tres.ok
+          on_text("#{c_red}[err] #{tres.output}#{c_r}\n")
+        else
+          first_line = str.split(tres.output, '\n')[0]
+          if first_line.len > 120
+            first_line = "#{first_line.slice(0, 120).to_string}..."
+          end
+          on_text("#{c_g}[ok]#{c_r} #{c_d}#{first_line}#{c_r}\n")
+        end
+      end
+      messages.push(chat_template.ChatMessage.new("tool", tres.output, tc.name, tc.id))
+    end
+  end
+
+  Result[AgentTurnResult, String].ok(
+    AgentTurnResult.new(last_final, steps, exec_count, tot_gen, last_cached, last_prompt, true)
+  )
+end
+
+def run_agent_oneshot(backend: chat_template.GenBackend, initial_prompt: String, cfg: AgentConfig) -> Result[I32, String]
+  ws = tools.ToolWorkspace.new(cfg.cwd, cfg.approval_mode)
+  messages = Array[chat_template.ChatMessage].new()
+  out_f = fs.stdout_file()
+  err_f = fs.stderr_file()
+  in_reader = io.BufReader.new(fs.stdin_file())
+  defer in_reader.close()
+
+  res = run_agent_turn(
+    backend,
+    ws,
+    messages,
+    initial_prompt,
+    cfg,
+    fn(tname: String, preview: String) -> String do
+      _ = err_f.write_str("\n#{preview}\nAllow #{tname}? [y/N/a]: ")
+      match in_reader.read_line()
+      when .ok(ln)
+        if ln != nil
+          return ln
+        end
+      when .err(_)
+      end
+      "n"
+    end,
+    fn(s: String) -> Void do
+      _ = out_f.write_str(s)
+    end
+  )?
+  if !cfg.quiet
+    _ = err_f.write_str("[agent: #{res.steps_used} step(s) · #{res.tool_calls_executed} tool(s) · #{res.total_generated_tokens} tok · cached #{res.last_cached_tokens}/#{res.last_prompt_tokens}]\n")
+  end
+  Result[I32, String].ok(0)
+end
+
+def run_agent_interactive(backend: chat_template.GenBackend, cfg: AgentConfig) -> I32
+  ws = tools.ToolWorkspace.new(cfg.cwd, cfg.approval_mode)
+  messages = Array[chat_template.ChatMessage].new()
+  c_b = agent_ansi(cfg.no_color, "1")
+  c_c = agent_ansi(cfg.no_color, "36")
+  c_d = agent_ansi(cfg.no_color, "2")
+  c_r = agent_ansi(cfg.no_color, "0")
+  out_f = fs.stdout_file()
+  err_f = fs.stderr_file()
+  reader = io.BufReader.new(fs.stdin_file())
+  defer reader.close()
+
+  puts("#{c_b}#{c_c}hlinfer agent#{c_r} · #{c_b}#{backend.model_id}#{c_r} (#{backend.arch_name} · #{backend.quant_name} · ctx #{backend.max_ctx})")
+  puts("#{c_d}Workspace: #{ws.root} · approval: #{tools.approval_mode_name(ws.approval_mode)} · max-steps: #{cfg.max_steps}#{c_r}")
+  puts("#{c_d}Commands: /reset · /compact · /approval <ask|auto|read-only> · /think · /quit#{c_r}")
+
+  while true
+    _ = out_f.write_str("\n#{c_b}#{c_c}agent>#{c_r} ")
+    line_opt = match reader.read_line()
+    when .err(_)
+      break
+    when .ok(v)
+      v
+    end
+    if line_opt == nil
+      puts("")
+      break
+    end
+    line = str.trim(line_opt)
+    if line.len == 0
+      next
+    elsif line == "/quit" or line == "/exit"
+      break
+    elsif line == "/reset"
+      backend.reset()
+      messages = Array[chat_template.ChatMessage].new()
+      puts("#{c_d}[agent context cleared]#{c_r}")
+      next
+    elsif line == "/compact"
+      n = compact_agent_messages(messages, 4)
+      puts("#{c_d}[compacted #{n} earlier message(s)]#{c_r}")
+      next
+    elsif line == "/think"
+      cfg.no_think = !cfg.no_think
+      puts("#{c_d}[qwen3 thinking: #{!cfg.no_think}]#{c_r}")
+      next
+    elsif line == "/approval" or str.starts_with(line, "/approval ")
+      rest = str.trim(line.slice(9, line.len).to_string)
+      if rest.len == 0
+        puts("#{c_d}[approval mode: #{tools.approval_mode_name(ws.approval_mode)}]#{c_r}")
+      else
+        match tools.parse_approval_mode(rest)
+        when .ok(m)
+          ws.approval_mode = m
+          puts("#{c_d}[approval mode: #{tools.approval_mode_name(ws.approval_mode)}]#{c_r}")
+        when .err(e)
+          _ = err_f.write_str("[#{e}]\n")
+        end
+      end
+      next
+    end
+
+    _ = out_f.write_str("\n")
+    turn_res = run_agent_turn(
+      backend,
+      ws,
+      messages,
+      line,
+      cfg,
+      fn(tname: String, preview: String) -> String do
+        _ = err_f.write_str("\n#{preview}\nAllow #{tname}? [y/N/a]: ")
+        match reader.read_line()
+        when .ok(ln)
+          if ln != nil
+            return ln
+          end
+        when .err(_)
+        end
+        "n"
+      end,
+      fn(s: String) -> Void do
+        _ = out_f.write_str(s)
+      end
+    )
+    match turn_res
+    when .err(e)
+      _ = err_f.write_str("[error: #{e}]\n")
+    when .ok(rep)
+      lim_note = ""
+      if rep.hit_step_limit
+        lim_note = " · step limit reached"
+      end
+      puts("#{c_d}[#{rep.steps_used} step(s) · #{rep.tool_calls_executed} tool(s) · #{rep.total_generated_tokens} tok · cached #{rep.last_cached_tokens}/#{rep.last_prompt_tokens}#{lim_note}]#{c_r}")
+    end
+  end
+  0
+end

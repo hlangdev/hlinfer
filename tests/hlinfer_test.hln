@@ -340,4 +340,187 @@ def test_cli_entrypoints() -> Void
   test.assert(inf.cli_main(["hlinfer", "list"]) == 0, "cli list")
   test.assert(inf.cli_main(["hlinfer", "bench", "-T", "2"]) == 0, "cli bench")
   test.assert(inf.cli_main(["hlinfer", "run", "/nonexistent/model/dir", "--no-think"]) != 0, "cli nonexistent errs cleanly")
+  test.assert(inf.cli_main(["hlinfer", "serve"]) != 0, "cli serve missing model errs")
+  test.assert(inf.cli_main(["hlinfer", "agent"]) != 0, "cli agent missing model errs")
+end
+
+def test_new_coding_aliases_and_device_modes() -> Void
+  test.assert(inf.resolve_hf_repo("qwen2.5-coder:7b") == "Qwen/Qwen2.5-Coder-7B-Instruct", "qwen2.5-coder:7b")
+  test.assert(inf.resolve_hf_repo("qwen2.5-coder:14b") == "Qwen/Qwen2.5-Coder-14B-Instruct", "qwen2.5-coder:14b")
+  test.assert(inf.resolve_hf_repo("qwen3:8b") == "Qwen/Qwen3-8B", "qwen3:8b")
+  test.assert(inf.resolve_hf_repo("qwen3:14b") == "Qwen/Qwen3-14B", "qwen3:14b")
+  test.assert(inf.resolve_hf_repo("deepseek-r1:7b") == "deepseek-ai/DeepSeek-R1-Distill-Qwen-7B", "deepseek-r1:7b")
+
+  match inf.parse_device_mode("cpu")
+  when .ok(v)
+    test.assert(v == inf.device_cpu, "device cpu")
+  when .err(e)
+    test.fail("parse_device_mode cpu: #{e}")
+  end
+  match inf.parse_device_mode("gpu")
+  when .ok(v)
+    test.assert(v == inf.device_gpu, "device gpu")
+  when .err(e)
+    test.fail("parse_device_mode gpu: #{e}")
+  end
+  match inf.parse_device_mode("auto")
+  when .ok(v)
+    test.assert(v == inf.device_auto, "device auto")
+  when .err(e)
+    test.fail("parse_device_mode auto: #{e}")
+  end
+  match inf.parse_device_mode("tpu")
+  when .ok(_)
+    test.fail("unknown device should error")
+  when .err(_)
+  end
+end
+
+def test_kv_prefix_reuse_bit_identical() -> Void
+  dir_path = path.join(fs.temp_dir(), "hlinfer_kv_prefix_reuse_test")
+  write_synthetic_checkpoint(dir_path, true)
+  defer cleanup_dir(dir_path)
+
+  m = match inf.load_model(dir_path, inf.quant_q4k_rep, 2, 128, false, false)
+  when .err(e)
+    test.fail("load_model prefix test: #{e}")
+    return
+  when .ok(v)
+    v
+  end
+  defer m.free_mem()
+
+  greedy = hlt.new_sampler_config(0.0, 40, 0.9, 0.0, 1.0, 16, 1)
+  p1 = m.tokenizer.encode("<|im_start|>system\nabc def<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n", false)
+  p2 = m.tokenizer.encode("<|im_start|>system\nabc def<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\nxyz<|im_end|>\n<|im_start|>user\nmore<|im_end|>\n<|im_start|>assistant\n", false)
+  test.assert(p1.len >= 4 and p2.len > p1.len, "prompt lengths valid for prefix reuse")
+
+  # Test both 1T (@[nogc]) and 2T (QuantPool) paths for exact bit-for-bit parity.
+  for tc_raw in [1, 2]
+    tc = tc_raw.to_i32
+    s_reuse = hlt.new_transformer_session(m.weights, tc)
+    defer s_reuse.free_mem()
+    s_fresh = hlt.new_transformer_session(m.weights, tc)
+    defer s_fresh.free_mem()
+
+    # Turn 1 primes KV cache with p1 + generated tokens.
+    r1 = match inf.generate_stream_ex(m, s_reuse, tc, p1, 3, greedy, Array[String].new(), true, fn(_p: String) -> Bool do true end)
+    when .err(e)
+      test.fail("turn1 (#{tc}T): #{e}")
+      return
+    when .ok(v)
+      v
+    end
+    test.assert(r1.cached_tokens == 0 and r1.prefill_tokens == p1.len, "turn1 has 0 cached tokens")
+
+    # Turn 2 reuses the common prefix with p1!
+    r2 = match inf.generate_stream_ex(m, s_reuse, tc, p2, 4, greedy, Array[String].new(), true, fn(_p: String) -> Bool do true end)
+    when .err(e)
+      test.fail("turn2 reuse (#{tc}T): #{e}")
+      return
+    when .ok(v)
+      v
+    end
+    test.assert(r2.cached_tokens >= p1.len, "turn2 cached at least p1 (#{r2.cached_tokens} >= #{p1.len})")
+    test.assert(r2.cached_tokens + r2.prefill_tokens == p2.len, "turn2 cached + prefill == prompt_len")
+
+    # Fresh full prefill of p2 on a clean session.
+    rf = match inf.generate_stream_ex(m, s_fresh, tc, p2, 4, greedy, Array[String].new(), false, fn(_p: String) -> Bool do true end)
+    when .err(e)
+      test.fail("turn2 fresh (#{tc}T): #{e}")
+      return
+    when .ok(v)
+      v
+    end
+
+    test.assert(r2.token_ids.len == rf.token_ids.len, "reuse vs fresh token count (#{tc}T)")
+    for i in 0..r2.token_ids.len
+      test.assert(r2.token_ids[i] == rf.token_ids[i], "reuse vs fresh token #{i} (#{tc}T)")
+    end
+    for vi in 0..256
+      b_reuse = bitcast[U32](s_reuse.logits[vi])
+      b_fresh = bitcast[U32](s_fresh.logits[vi])
+      test.assert(b_reuse == b_fresh, "bit-identical logit[#{vi}] reuse vs fresh (#{tc}T)")
+    end
+
+    # Turn 3: exact identical prompt p2 again -> must rewind by 1 so logits are recomputed cleanly.
+    r3 = match inf.generate_stream_ex(m, s_reuse, tc, p2, 4, greedy, Array[String].new(), true, fn(_p: String) -> Bool do true end)
+    when .err(e)
+      test.fail("turn3 identical prompt (#{tc}T): #{e}")
+      return
+    when .ok(v)
+      v
+    end
+    test.assert(r3.cached_tokens == p2.len - 1 and r3.prefill_tokens == 1, "identical prompt keeps len-1 and feeds 1")
+    for i in 0..r3.token_ids.len
+      test.assert(r3.token_ids[i] == rf.token_ids[i], "identical prompt token #{i} matches fresh (#{tc}T)")
+    end
+  end
+end
+
+def test_rope_scaling_and_stop_generation() -> Void
+  dir_path = path.join(fs.temp_dir(), "hlinfer_rope_scaling_test")
+  write_synthetic_checkpoint(dir_path, true)
+  defer cleanup_dir(dir_path)
+
+  # Inject rope_scaling with factor 2.0 into config.json so max_ctx=2048 extends beyond base 1024.
+  cfg_path = path.join(dir_path, "config.json")
+  orig = fs.read_file(cfg_path) ?? ""
+  scaled_cfg = str.replace_all(orig, "\"rope_theta\":1000000", "\"rope_theta\":1000000,\"rope_scaling\":{\"type\":\"linear\",\"factor\":2.0}")
+  test.assert(fs.write_file(cfg_path, scaled_cfg), "write rope_scaling config")
+
+  m = match inf.load_model(dir_path, inf.quant_q4k_rep, 2, 2048, false, false)
+  when .err(e)
+    test.fail("load rope_scaling model: #{e}")
+    return
+  when .ok(v)
+    v
+  end
+  defer m.free_mem()
+
+  test.assert(m.rope_scale_type == "linear", "detected linear rope_scaling")
+  test.assert(m.rope_scale_factor > 1.99 and m.rope_scale_factor < 2.01, "detected rope_scaling factor 2.0")
+  test.assert(m.weights.cfg().max_seq == 2048, "extended max_seq via rope_scaling (got #{m.weights.cfg().max_seq})")
+
+  s1 = hlt.new_transformer_session(m.weights, 1)
+  defer s1.free_mem()
+  s2 = hlt.new_transformer_session(m.weights, 2)
+  defer s2.free_mem()
+  pids = m.tokenizer.encode("abc def", false)
+  greedy = hlt.new_sampler_config(0.0, 40, 0.9, 0.0, 1.0, 16, 1)
+
+  g1 = match inf.generate_stream_ex(m, s1, 1, pids, 5, greedy, Array[String].new(), true, fn(_p: String) -> Bool do true end)
+  when .err(e)
+    test.fail("rope scaled 1T: #{e}")
+    return
+  when .ok(r)
+    r
+  end
+  g2 = match inf.generate_stream_ex(m, s2, 2, pids, 5, greedy, Array[String].new(), true, fn(_p: String) -> Bool do true end)
+  when .err(e)
+    test.fail("rope scaled 2T: #{e}")
+    return
+  when .ok(r)
+    r
+  end
+  pm = hlt.compare_f32_tensors(s1.logits.ptr, s2.logits.ptr, 256)
+  test.assert(pm.cosine_sim > 0.9999, "rope_scaled 1T vs 2T parity (cos=#{pm.cosine_sim})")
+
+  # Verify stop sequence cuts off generated output cleanly.
+  if g1.text.len >= 2
+    stop_str = g1.text.slice(1, 2).to_string
+    s_stop = hlt.new_transformer_session(m.weights, 1)
+    defer s_stop.free_mem()
+    gs = match inf.generate_stream_ex(m, s_stop, 1, pids, 5, greedy, [stop_str], true, fn(_p: String) -> Bool do true end)
+    when .err(e)
+      test.fail("stop seq generate: #{e}")
+      return
+    when .ok(r)
+      r
+    end
+    test.assert(gs.hit_stop, "stop sequence triggered hit_stop")
+    test.assert(gs.stop_reason == "stop", "stop_reason == stop")
+    test.assert(!str.contains(gs.text, stop_str), "stop sequence trimmed from output")
+    test.assert(gs.text == g1.text.slice(0, 1).to_string, "exact prefix preserved before stop")
+  end
 end

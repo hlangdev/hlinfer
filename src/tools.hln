@@ -1,0 +1,850 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+# Workspace-confined coding agent tools, approval policy, and compact diffs.
+
+import "std/env" as env
+import "std/fs" as fs
+import "std/json" as json
+import "std/path" as path
+import "std/process" as process
+import "std/result" as result
+import "std/str" as str
+import chat_template
+
+@[nogc]
+def approval_ask() -> I32
+  0
+end
+
+@[nogc]
+def approval_auto() -> I32
+  1
+end
+
+@[nogc]
+def approval_read_only() -> I32
+  2
+end
+
+def parse_approval_mode(raw: String) -> Result[I32, String]
+  s = str.to_lower(str.trim(raw))
+  if s == "ask"
+    return Result[I32, String].ok(approval_ask())
+  elsif s == "auto"
+    return Result[I32, String].ok(approval_auto())
+  elsif s == "read-only" or s == "readonly" or s == "ro"
+    return Result[I32, String].ok(approval_read_only())
+  end
+  Result[I32, String].err("unknown approval mode '#{raw}' (ask, auto, read-only)")
+end
+
+def approval_mode_name(mode: I32) -> String
+  if mode == approval_auto()
+    return "auto"
+  elsif mode == approval_read_only()
+    return "read-only"
+  end
+  "ask"
+end
+
+def is_mutating_tool(name: String) -> Bool
+  name == "write_file" or name == "edit_file" or name == "run_command"
+end
+
+class ToolWorkspace
+  root: String
+  approval_mode: I32
+  allow_outside: Bool
+  max_output_bytes: Usize
+
+  def initialize(root_dir: String, @approval_mode: I32 = 0, @allow_outside: Bool = false, @max_output_bytes: Usize = 16384)
+    canon = match fs.realpath(root_dir)
+    when .ok(rp)
+      rp
+    when .err(_)
+      normalize_lexical_path(root_dir)
+    end
+    @root = strip_trailing_slash(canon)
+  end
+end
+
+class ToolExecResult
+  ok: Bool
+  output: String
+  diff_preview: String
+  denied: Bool
+
+  def initialize(@ok: Bool, @output: String, @diff_preview: String = "", @denied: Bool = false)
+  end
+end
+
+def strip_trailing_slash(p: String) -> String
+  if p.len <= 1
+    return p
+  end
+  stop = p.len
+  while stop > 1 and p[stop - 1] == '/'
+    stop -= 1
+  end
+  p.slice(0, stop).to_string
+end
+
+def normalize_lexical_path(raw: String) -> String
+  if raw.len == 0
+    return "."
+  end
+  is_abs = raw[0] == '/'
+  segs = str.split(raw, '/')
+  stack = Array[String].new()
+  for seg in segs
+    if seg.len == 0 or seg == "."
+      next
+    elsif seg == ".."
+      if stack.len > 0 and stack[stack.len - 1] != ".."
+        nxt = Array[String].new()
+        i: Usize = 0
+        while i + 1 < stack.len
+          nxt.push(stack[i])
+          i += 1
+        end
+        stack = nxt
+      elsif !is_abs
+        stack.push("..")
+      end
+    else
+      stack.push(seg)
+    end
+  end
+  joined = str.join(stack, "/")
+  if is_abs
+    if joined.len == 0
+      return "/"
+    end
+    return "/#{joined}"
+  end
+  if joined.len == 0
+    return "."
+  end
+  joined
+end
+
+def path_within_root(root: String, candidate: String) -> Bool
+  r = strip_trailing_slash(root)
+  c = strip_trailing_slash(candidate)
+  if r == "/"
+    return str.starts_with(c, "/")
+  end
+  if c == r
+    return true
+  end
+  str.starts_with(c, "#{r}/")
+end
+
+def resolve_workspace_path(root: String, raw_path: String, must_exist: Bool, allow_outside: Bool) -> Result[String, String]
+  p = str.trim(raw_path)
+  if p.len == 0
+    p = "."
+  end
+  i: Usize = 0
+  while i < p.len
+    if p[i] == 0
+      return Result[String, String].err("invalid NUL byte in path")
+    end
+    i += 1
+  end
+
+  joined = p
+  if p[0] != '/'
+    joined = path.join(root, p)
+  end
+  norm = normalize_lexical_path(joined)
+
+  if !allow_outside and !path_within_root(root, norm)
+    return Result[String, String].err("path '#{raw_path}' escapes workspace root '#{root}'")
+  end
+
+  if fs.exists(norm)
+    rp = fs.realpath(norm)?
+    if !allow_outside and !path_within_root(root, rp)
+      return Result[String, String].err("resolved path '#{raw_path}' escapes workspace root")
+    end
+    return Result[String, String].ok(rp)
+  end
+
+  if must_exist
+    return Result[String, String].err("path not found: '#{raw_path}'")
+  end
+
+  # Verify deepest existing ancestor cannot escape workspace via symlink.
+  cur = path.dirname(norm)
+  tail_segs = Array[String].new()
+  tail_segs.push(path.basename(norm))
+  guard: Usize = 0
+  while !fs.exists(cur) and cur != "/" and cur != "." and guard < 64
+    tail_segs.push(path.basename(cur))
+    nxt = path.dirname(cur)
+    if nxt == cur
+      break
+    end
+    cur = nxt
+    guard += 1
+  end
+  if fs.exists(cur)
+    anc = fs.realpath(cur)?
+    if !allow_outside and !path_within_root(root, anc)
+      return Result[String, String].err("parent directory of '#{raw_path}' escapes workspace root")
+    end
+    rebuilt = anc
+    ti = tail_segs.len
+    while ti > 0
+      ti -= 1
+      rebuilt = path.join(rebuilt, tail_segs[ti])
+    end
+    rebuilt = normalize_lexical_path(rebuilt)
+    if !allow_outside and !path_within_root(root, rebuilt)
+      return Result[String, String].err("path '#{raw_path}' escapes workspace root")
+    end
+    return Result[String, String].ok(rebuilt)
+  end
+
+  Result[String, String].ok(norm)
+end
+
+def rel_to_root(root: String, full: String) -> String
+  r = strip_trailing_slash(root)
+  if full == r
+    return "."
+  end
+  pref = "#{r}/"
+  if str.starts_with(full, pref)
+    return full.slice(pref.len, full.len).to_string
+  end
+  full
+end
+
+def truncate_output(s: String, max_bytes: Usize) -> String
+  if max_bytes == 0 or s.len <= max_bytes
+    return s
+  end
+  dropped = s.len - max_bytes
+  "#{s.slice(0, max_bytes).to_string}\n... [truncated #{dropped} bytes]"
+end
+
+def is_binary_content(s: String) -> Bool
+  lim = s.len
+  if lim > 4096
+    lim = 4096
+  end
+  i: Usize = 0
+  while i < lim
+    if s[i] == 0
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+def should_skip_dir_name(name: String) -> Bool
+  name == ".git" or name == "node_modules" or name == "target" or name == ".cache"
+end
+
+def glob_match_at(pat: String, pi: Usize, txt: String, ti: Usize) -> Bool
+  p = pi
+  t = ti
+  star_p: I64 = -1
+  star_t: Usize = 0
+  while t < txt.len
+    if p < pat.len and (pat[p] == '?' or pat[p] == txt[t])
+      p += 1
+      t += 1
+    elsif p < pat.len and pat[p] == '*'
+      star_p = p.to_i64
+      star_t = t
+      p += 1
+    elsif star_p >= 0
+      p = star_p.to_usize + 1
+      star_t += 1
+      t = star_t
+    else
+      return false
+    end
+  end
+  while p < pat.len and pat[p] == '*'
+    p += 1
+  end
+  p == pat.len
+end
+
+def glob_matches(pattern: String, rel_path: String, base_name: String) -> Bool
+  if pattern.len == 0 or pattern == "*" or pattern == "**"
+    return true
+  end
+  has_wild = str.contains(pattern, "*") or str.contains(pattern, "?")
+  if !has_wild
+    return str.contains(rel_path, pattern) or str.contains(base_name, pattern)
+  end
+  if str.contains(pattern, "/")
+    return glob_match_at(pattern, 0, rel_path, 0)
+  end
+  glob_match_at(pattern, 0, base_name, 0) or glob_match_at(pattern, 0, rel_path, 0)
+end
+
+def tool_read_file(ws: ToolWorkspace, args_v: json.JsonValue) -> ToolExecResult
+  raw_path = json.obj_get_str(args_v, "path") ?? ""
+  if raw_path.len == 0
+    return ToolExecResult.new(false, "error: read_file requires 'path'")
+  end
+  full = match resolve_workspace_path(ws.root, raw_path, true, ws.allow_outside)
+  when .ok(p)
+    p
+  when .err(e)
+    return ToolExecResult.new(false, "error: #{e}")
+  end
+  if fs.is_dir(full)
+    return ToolExecResult.new(false, "error: '#{raw_path}' is a directory; use list_dir")
+  end
+  content_opt = fs.read_file(full)
+  if content_opt == nil
+    return ToolExecResult.new(false, "error: failed to read '#{raw_path}'")
+  end
+  if is_binary_content(content_opt)
+    return ToolExecResult.new(false, "error: '#{raw_path}' appears to be a binary file (#{content_opt.len} bytes)")
+  end
+  lines = str.split(content_opt, '\n')
+  total_lines = lines.len
+  s_opt = json.obj_get_i64(args_v, "start_line")
+  e_opt = json.obj_get_i64(args_v, "end_line")
+  start_l: Usize = 1
+  if s_opt != nil and s_opt > 1
+    start_l = s_opt.to_usize
+  end
+  end_l = total_lines
+  if e_opt != nil and e_opt > 0 and e_opt.to_usize < end_l
+    end_l = e_opt.to_usize
+  end
+  if start_l > total_lines
+    return ToolExecResult.new(true, "File #{rel_to_root(ws.root, full)} has #{total_lines} lines (requested start_line=#{start_l}).")
+  end
+  max_lines: Usize = 400
+  clipped_lines = false
+  if end_l - start_l + 1 > max_lines
+    end_l = start_l + max_lines - 1
+    clipped_lines = true
+  end
+  out = Array[String].new()
+  out.push("File: #{rel_to_root(ws.root, full)} (lines #{start_l}-#{end_l} of #{total_lines})")
+  ln = start_l
+  while ln <= end_l
+    out.push("#{ln} | #{lines[ln - 1]}")
+    ln += 1
+  end
+  if clipped_lines
+    out.push("... [line cap reached; pass start_line/end_line to view more]")
+  end
+  ToolExecResult.new(true, truncate_output(str.join(out, "\n"), ws.max_output_bytes))
+end
+
+def tool_write_file(ws: ToolWorkspace, args_v: json.JsonValue) -> ToolExecResult
+  raw_path = json.obj_get_str(args_v, "path") ?? ""
+  content_opt = json.obj_get_str(args_v, "content")
+  if raw_path.len == 0 or content_opt == nil
+    return ToolExecResult.new(false, "error: write_file requires 'path' and 'content'")
+  end
+  full = match resolve_workspace_path(ws.root, raw_path, false, ws.allow_outside)
+  when .ok(p)
+    p
+  when .err(e)
+    return ToolExecResult.new(false, "error: #{e}")
+  end
+  parent = path.dirname(full)
+  if parent.len > 0 and !fs.is_dir(parent)
+    if !fs.mkdir_all(parent)
+      return ToolExecResult.new(false, "error: cannot create parent directory '#{parent}'")
+    end
+  end
+  if !fs.write_file(full, content_opt)
+    return ToolExecResult.new(false, "error: failed to write '#{raw_path}'")
+  end
+  n_lines = str.split(content_opt, '\n').len
+  ToolExecResult.new(true, "Wrote #{content_opt.len} bytes (#{n_lines} lines) to #{rel_to_root(ws.root, full)}.")
+end
+
+def count_occurrences(hay: String, needle: String) -> Usize
+  if needle.len == 0 or hay.len < needle.len
+    return 0
+  end
+  cnt: Usize = 0
+  pos: Usize = 0
+  while pos + needle.len <= hay.len
+    idx = chat_template.index_of_from(hay, needle, pos)
+    if idx == nil
+      break
+    end
+    cnt += 1
+    pos = idx + needle.len
+  end
+  cnt
+end
+
+def build_compact_diff(rel_path: String, old_text: String, new_text: String) -> String
+  out = Array[String].new()
+  out.push("--- a/#{rel_path}")
+  out.push("+++ b/#{rel_path}")
+  for ln in str.split(old_text, '\n')
+    out.push("-#{ln}")
+  end
+  for ln in str.split(new_text, '\n')
+    out.push("+#{ln}")
+  end
+  truncate_output(str.join(out, "\n"), 4096)
+end
+
+def tool_edit_file(ws: ToolWorkspace, args_v: json.JsonValue) -> ToolExecResult
+  raw_path = json.obj_get_str(args_v, "path") ?? ""
+  old_opt = json.obj_get_str(args_v, "old_text")
+  new_opt = json.obj_get_str(args_v, "new_text")
+  if raw_path.len == 0 or old_opt == nil or new_opt == nil
+    return ToolExecResult.new(false, "error: edit_file requires 'path', 'old_text', and 'new_text'")
+  end
+  if old_opt.len == 0
+    return ToolExecResult.new(false, "error: edit_file 'old_text' must not be empty")
+  end
+  full = match resolve_workspace_path(ws.root, raw_path, true, ws.allow_outside)
+  when .ok(p)
+    p
+  when .err(e)
+    return ToolExecResult.new(false, "error: #{e}")
+  end
+  orig = fs.read_file(full)
+  if orig == nil
+    return ToolExecResult.new(false, "error: failed to read '#{raw_path}'")
+  end
+  occ = count_occurrences(orig, old_opt)
+  if occ == 0
+    return ToolExecResult.new(false, "error: old_text not found in '#{raw_path}'")
+  elsif occ > 1
+    return ToolExecResult.new(false, "error: old_text matched #{occ} times in '#{raw_path}'; provide more surrounding context for a unique match")
+  end
+  idx = chat_template.index_of_from(orig, old_opt, 0)
+  if idx == nil
+    return ToolExecResult.new(false, "error: internal match error")
+  end
+  updated = orig.slice(0, idx).to_string + new_opt + orig.slice(idx + old_opt.len, orig.len).to_string
+  if !fs.write_file(full, updated)
+    return ToolExecResult.new(false, "error: failed to write '#{raw_path}'")
+  end
+  rel = rel_to_root(ws.root, full)
+  diff = build_compact_diff(rel, old_opt, new_opt)
+  ToolExecResult.new(true, "Edited #{rel} successfully.\n#{diff}", diff)
+end
+
+def list_dir_walk(dir_path: String, depth: Usize, max_depth: Usize, out: Array[String], limit: Usize) -> Void
+  if out.len >= limit
+    return
+  end
+  entries = match fs.list_dir(dir_path)
+  when .ok(es)
+    es
+  when .err(_)
+    return
+  end
+  indent = str.repeat("  ", depth.to_i64)
+  for ent in entries
+    if out.len >= limit
+      return
+    end
+    if depth > 0 and should_skip_dir_name(ent.name)
+      next
+    end
+    child = path.join(dir_path, ent.name)
+    match ent.kind
+    when .dir
+      out.push("#{indent}#{ent.name}/")
+      if depth + 1 < max_depth and !should_skip_dir_name(ent.name)
+        list_dir_walk(child, depth + 1, max_depth, out, limit)
+      end
+    when .symlink
+      out.push("#{indent}#{ent.name}@")
+    else
+      out.push("#{indent}#{ent.name}")
+    end
+  end
+end
+
+def tool_list_dir(ws: ToolWorkspace, args_v: json.JsonValue) -> ToolExecResult
+  raw_path = json.obj_get_str(args_v, "path") ?? "."
+  md_opt = json.obj_get_i64(args_v, "max_depth")
+  max_depth: Usize = 2
+  if md_opt != nil and md_opt >= 1
+    max_depth = md_opt.to_usize
+    if max_depth > 5
+      max_depth = 5
+    end
+  end
+  full = match resolve_workspace_path(ws.root, raw_path, true, ws.allow_outside)
+  when .ok(p)
+    p
+  when .err(e)
+    return ToolExecResult.new(false, "error: #{e}")
+  end
+  if !fs.is_dir(full)
+    return ToolExecResult.new(false, "error: '#{raw_path}' is not a directory")
+  end
+  out = Array[String].new()
+  limit: Usize = 300
+  list_dir_walk(full, 0, max_depth, out, limit)
+  if out.len >= limit
+    out.push("... [capped at #{limit} entries]")
+  end
+  ToolExecResult.new(true, truncate_output(str.join(out, "\n"), ws.max_output_bytes))
+end
+
+def find_files_walk(root: String, dir_path: String, pattern: String, out: Array[String], limit: Usize, depth: Usize) -> Void
+  if out.len >= limit or depth > 16
+    return
+  end
+  entries = match fs.list_dir(dir_path)
+  when .ok(es)
+    es
+  when .err(_)
+    return
+  end
+  for ent in entries
+    if out.len >= limit
+      return
+    end
+    if should_skip_dir_name(ent.name)
+      next
+    end
+    child = path.join(dir_path, ent.name)
+    rel = rel_to_root(root, child)
+    match ent.kind
+    when .dir
+      find_files_walk(root, child, pattern, out, limit, depth + 1)
+    else
+      if glob_matches(pattern, rel, ent.name)
+        out.push(rel)
+      end
+    end
+  end
+end
+
+def tool_find_files(ws: ToolWorkspace, args_v: json.JsonValue) -> ToolExecResult
+  pattern = json.obj_get_str(args_v, "pattern") ?? "*"
+  raw_path = json.obj_get_str(args_v, "path") ?? "."
+  full = match resolve_workspace_path(ws.root, raw_path, true, ws.allow_outside)
+  when .ok(p)
+    p
+  when .err(e)
+    return ToolExecResult.new(false, "error: #{e}")
+  end
+  if !fs.is_dir(full)
+    return ToolExecResult.new(false, "error: '#{raw_path}' is not a directory")
+  end
+  out = Array[String].new()
+  limit: Usize = 200
+  find_files_walk(ws.root, full, pattern, out, limit, 0)
+  if out.len == 0
+    return ToolExecResult.new(true, "No files matched '#{pattern}'.")
+  end
+  if out.len >= limit
+    out.push("... [capped at #{limit} matches]")
+  end
+  ToolExecResult.new(true, truncate_output(str.join(out, "\n"), ws.max_output_bytes))
+end
+
+def grep_file(root: String, full: String, pattern: String, out: Array[String], limit: Usize) -> Void
+  if out.len >= limit
+    return
+  end
+  sz = fs.file_size(full) ?? 0
+  if sz <= 0 or sz > 2097152
+    return
+  end
+  raw = fs.read_file(full)
+  if raw == nil or is_binary_content(raw)
+    return
+  end
+  if !str.contains(raw, pattern)
+    return
+  end
+  rel = rel_to_root(root, full)
+  lines = str.split(raw, '\n')
+  i: Usize = 0
+  while i < lines.len and out.len < limit
+    if str.contains(lines[i], pattern)
+      ln_txt = lines[i]
+      if ln_txt.len > 240
+        ln_txt = "#{ln_txt.slice(0, 240).to_string}..."
+      end
+      out.push("#{rel}:#{i + 1}: #{ln_txt}")
+    end
+    i += 1
+  end
+end
+
+def grep_walk(root: String, dir_path: String, pattern: String, out: Array[String], limit: Usize, depth: Usize) -> Void
+  if out.len >= limit or depth > 16
+    return
+  end
+  entries = match fs.list_dir(dir_path)
+  when .ok(es)
+    es
+  when .err(_)
+    return
+  end
+  for ent in entries
+    if out.len >= limit
+      return
+    end
+    if should_skip_dir_name(ent.name)
+      next
+    end
+    child = path.join(dir_path, ent.name)
+    match ent.kind
+    when .dir
+      grep_walk(root, child, pattern, out, limit, depth + 1)
+    when .file
+      grep_file(root, child, pattern, out, limit)
+    else
+    end
+  end
+end
+
+def tool_grep_search(ws: ToolWorkspace, args_v: json.JsonValue) -> ToolExecResult
+  pattern = json.obj_get_str(args_v, "pattern") ?? ""
+  if pattern.len == 0
+    return ToolExecResult.new(false, "error: grep_search requires non-empty 'pattern'")
+  end
+  raw_path = json.obj_get_str(args_v, "path") ?? "."
+  full = match resolve_workspace_path(ws.root, raw_path, true, ws.allow_outside)
+  when .ok(p)
+    p
+  when .err(e)
+    return ToolExecResult.new(false, "error: #{e}")
+  end
+  out = Array[String].new()
+  limit: Usize = 150
+  if fs.is_file(full)
+    grep_file(ws.root, full, pattern, out, limit)
+  else
+    grep_walk(ws.root, full, pattern, out, limit, 0)
+  end
+  if out.len == 0
+    return ToolExecResult.new(true, "No matches for '#{pattern}'.")
+  end
+  if out.len >= limit
+    out.push("... [capped at #{limit} matches]")
+  end
+  ToolExecResult.new(true, truncate_output(str.join(out, "\n"), ws.max_output_bytes))
+end
+
+def shell_single_quote(s: String) -> String
+  out = Array[U8].new()
+  out.push('\'')
+  i: Usize = 0
+  while i < s.len
+    if s[i] == '\''
+      out.push('\'')
+      out.push('\\')
+      out.push('\'')
+      out.push('\'')
+    else
+      out.push(s[i])
+    end
+    i += 1
+  end
+  out.push('\'')
+  out.as_slice.to_string
+end
+
+def tool_run_command(ws: ToolWorkspace, args_v: json.JsonValue) -> ToolExecResult
+  cmd = json.obj_get_str(args_v, "command") ?? ""
+  if cmd.len == 0
+    return ToolExecResult.new(false, "error: run_command requires 'command'")
+  end
+  timeout_ms = json.obj_get_i64(args_v, "timeout_ms") ?? 30000
+  if timeout_ms < 100
+    timeout_ms = 100
+  elsif timeout_ms > 300000
+    timeout_ms = 300000
+  end
+  wrapped = "cd #{shell_single_quote(ws.root)} && #{cmd}"
+  timeout_bin = process.look_path("timeout")
+  cap_res = Result[process.ProcessOutput, String].err("not executed")
+  if timeout_bin != nil
+    secs = (timeout_ms + 999) / 1000
+    if secs < 1
+      secs = 1
+    end
+    cap_res = process.capture(timeout_bin, ["-k", "1", "#{secs}", "/bin/sh", "-c", wrapped])
+  else
+    cap_res = process.capture("/bin/sh", ["-c", wrapped])
+  end
+  match cap_res
+  when .err(e)
+    ToolExecResult.new(false, "error: #{e}")
+  when .ok(po)
+    parts = Array[String].new()
+    parts.push("exit_code: #{po.status}")
+    if po.stdout.len > 0
+      parts.push("stdout:\n#{po.stdout}")
+    end
+    if po.stderr.len > 0
+      parts.push("stderr:\n#{po.stderr}")
+    end
+    ToolExecResult.new(po.status == 0, truncate_output(str.join(parts, "\n"), ws.max_output_bytes))
+  end
+end
+
+def preview_tool_call(call: chat_template.ToolCall) -> String
+  parsed = match json.parse(call.arguments)
+  when .ok(v)
+    v
+  when .err(_)
+    return "#{call.name}(#{call.arguments})"
+  end
+  if call.name == "run_command"
+    cmd = json.obj_get_str(parsed, "command") ?? ""
+    return "run_command: #{cmd}"
+  elsif call.name == "write_file"
+    p = json.obj_get_str(parsed, "path") ?? ""
+    c = json.obj_get_str(parsed, "content") ?? ""
+    return "write_file: #{p} (#{c.len} bytes)"
+  elsif call.name == "edit_file"
+    p = json.obj_get_str(parsed, "path") ?? ""
+    old_s = json.obj_get_str(parsed, "old_text") ?? ""
+    new_s = json.obj_get_str(parsed, "new_text") ?? ""
+    return "edit_file: #{p}\n#{build_compact_diff(p, old_s, new_s)}"
+  end
+  "#{call.name}(#{call.arguments})"
+end
+
+def execute_tool_call(ws: ToolWorkspace, call: chat_template.ToolCall, ask_fn: Fn(String, String) -> String) -> ToolExecResult
+  if is_mutating_tool(call.name)
+    if ws.approval_mode == approval_read_only()
+      return ToolExecResult.new(false, "Permission denied: tool '#{call.name}' is disabled in read-only mode.", "", true)
+    elsif ws.approval_mode == approval_ask()
+      prev = preview_tool_call(call)
+      ans = str.to_lower(str.trim(ask_fn(call.name, prev)))
+      if ans == "a" or ans == "always" or ans == "auto"
+        ws.approval_mode = approval_auto()
+      elsif ans != "y" and ans != "yes"
+        return ToolExecResult.new(false, "Permission denied: user declined tool '#{call.name}'.", "", true)
+      end
+    end
+  end
+
+  args_v = match json.parse(call.arguments)
+  when .ok(v)
+    v
+  when .err(e)
+    return ToolExecResult.new(false, "error: invalid JSON arguments for '#{call.name}': #{e}")
+  end
+
+  if call.name == "read_file"
+    return tool_read_file(ws, args_v)
+  elsif call.name == "write_file"
+    return tool_write_file(ws, args_v)
+  elsif call.name == "edit_file"
+    return tool_edit_file(ws, args_v)
+  elsif call.name == "list_dir"
+    return tool_list_dir(ws, args_v)
+  elsif call.name == "find_files"
+    return tool_find_files(ws, args_v)
+  elsif call.name == "grep_search"
+    return tool_grep_search(ws, args_v)
+  elsif call.name == "run_command"
+    return tool_run_command(ws, args_v)
+  end
+  ToolExecResult.new(false, "error: unknown tool '#{call.name}'")
+end
+
+def coding_agent_tools() -> Array[chat_template.ToolDef]
+  [
+    chat_template.ToolDef.new(
+      "read_file",
+      "Read a text file in the workspace with line numbers.",
+      "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Relative or workspace file path\"},\"start_line\":{\"type\":\"integer\",\"description\":\"1-indexed start line\"},\"end_line\":{\"type\":\"integer\",\"description\":\"1-indexed inclusive end line\"}},\"required\":[\"path\"]}"
+    ),
+    chat_template.ToolDef.new(
+      "write_file",
+      "Create or overwrite a file in the workspace.",
+      "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Relative or workspace file path\"},\"content\":{\"type\":\"string\",\"description\":\"Full file content\"}},\"required\":[\"path\",\"content\"]}"
+    ),
+    chat_template.ToolDef.new(
+      "edit_file",
+      "Replace a single exact match of old_text with new_text in a workspace file.",
+      "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Relative or workspace file path\"},\"old_text\":{\"type\":\"string\",\"description\":\"Exact unique substring to replace\"},\"new_text\":{\"type\":\"string\",\"description\":\"Replacement text\"}},\"required\":[\"path\",\"old_text\",\"new_text\"]}"
+    ),
+    chat_template.ToolDef.new(
+      "list_dir",
+      "List files and subdirectories in the workspace.",
+      "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Directory path (default '.')\"},\"max_depth\":{\"type\":\"integer\",\"description\":\"Recursion depth 1..5 (default 2)\"}}}"
+    ),
+    chat_template.ToolDef.new(
+      "find_files",
+      "Recursively find files matching a glob or substring pattern.",
+      "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Glob or filename substring (e.g. '*.hln')\"},\"path\":{\"type\":\"string\",\"description\":\"Subdirectory to search (default '.')\"}},\"required\":[\"pattern\"]}"
+    ),
+    chat_template.ToolDef.new(
+      "grep_search",
+      "Search workspace text files for an exact substring match.",
+      "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Exact text to search for\"},\"path\":{\"type\":\"string\",\"description\":\"Optional file or subdirectory (default '.')\"}},\"required\":[\"pattern\"]}"
+    ),
+    chat_template.ToolDef.new(
+      "run_command",
+      "Run a shell command inside the workspace root and return exit code, stdout, and stderr.",
+      "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Shell command to execute\"},\"timeout_ms\":{\"type\":\"integer\",\"description\":\"Timeout in milliseconds (default 30000)\"}},\"required\":[\"command\"]}"
+    )
+  ]
+end
+
+def build_workspace_system_prompt(root: String, extra_system: String = "") -> String
+  lines = Array[String].new()
+  lines.push("You are a local coding agent running inside hlinfer.")
+  lines.push("Inspect files before editing, make minimal verified changes, and use the provided tools directly.")
+  lines.push("Workspace root: #{root}")
+  lines.push("Platform: #{env.os_name()}/#{env.arch_name()}")
+
+  match fs.list_dir(root)
+  when .ok(entries)
+    top = Array[String].new()
+    i: Usize = 0
+    while i < entries.len and top.len < 40
+      ent = entries[i]
+      match ent.kind
+      when .dir
+        top.push("#{ent.name}/")
+      else
+        top.push(ent.name)
+      end
+      i += 1
+    end
+    if top.len > 0
+      lines.push("Top-level entries: #{str.join(top, ", ")}")
+    end
+  when .err(_)
+  end
+
+  agents_path = path.join(root, "AGENTS.md")
+  if fs.is_file(agents_path)
+    ag = fs.read_file(agents_path)
+    if ag != nil and ag.len > 0
+      trimmed = ag
+      if trimmed.len > 4000
+        trimmed = "#{trimmed.slice(0, 4000).to_string}\n... [AGENTS.md truncated]"
+      end
+      lines.push("")
+      lines.push("Workspace AGENTS.md:")
+      lines.push(trimmed)
+    end
+  end
+
+  if extra_system.len > 0
+    lines.push("")
+    lines.push(extra_system)
+  end
+  str.join(lines, "\n")
+end

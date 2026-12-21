@@ -1,0 +1,1114 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+# OpenAI Chat Completions & Responses API HTTP/1.1 server for local coding agents.
+
+import "std/fs" as fs
+import "std/json" as json
+import "std/map" as map
+import "std/net" as net
+import "std/process" as process
+import "std/result" as result
+import "std/str" as str
+import "std/time" as time
+import chat_template
+
+class HttpRequest
+  method: String
+  path: String
+  raw_target: String
+  headers: map.StrMap
+  body: String
+
+  def initialize(@method: String, @path: String, @raw_target: String, @headers: map.StrMap, @body: String)
+  end
+
+  def header(key: String) -> String?
+    @headers.get(str.to_lower(key))
+  end
+end
+
+class ServerConfig
+  host: String
+  port: U16
+  api_key: String
+  default_temp: F64
+  default_top_p: F64
+  default_top_k: Usize
+  default_max_tokens: Usize
+  no_think: Bool
+  max_requests: I64
+  quiet: Bool
+
+  def initialize(
+      @host: String = "127.0.0.1",
+      @port: U16 = 8080,
+      @api_key: String = "",
+      @default_temp: F64 = 0.6,
+      @default_top_p: F64 = 0.9,
+      @default_top_k: Usize = 40,
+      @default_max_tokens: Usize = 2048,
+      @no_think: Bool = false,
+      @max_requests: I64 = 0,
+      @quiet: Bool = false
+    )
+  end
+end
+
+class ServerState
+  backend: chat_template.GenBackend
+  cfg: ServerConfig
+  req_seq: U64
+
+  def initialize(@backend: chat_template.GenBackend, @cfg: ServerConfig)
+    @req_seq = 0
+  end
+
+  def next_id(prefix: String) -> String
+    @req_seq += 1
+    "#{prefix}#{@req_seq}"
+  end
+end
+
+def server_log(cfg: ServerConfig, msg: String) -> Void
+  if !cfg.quiet
+    _ = fs.stderr_file().write_str("#{msg}\n")
+  end
+end
+
+def find_crlf2(buf: Array[U8]) -> I64
+  if buf.len < 4
+    return -1
+  end
+  i: Usize = 0
+  while i + 3 < buf.len
+    if buf[i] == 13 and buf[i + 1] == 10 and buf[i + 2] == 13 and buf[i + 3] == 10
+      return (i + 4).to_i64
+    end
+    i += 1
+  end
+  -1
+end
+
+def parse_hex_usize(raw: String) -> Usize?
+  s = str.trim(raw)
+  semi = str.index_of(s, ";")
+  if semi != nil
+    s = str.trim(s.slice(0, semi).to_string)
+  end
+  if s.len == 0
+    return nil
+  end
+  acc: Usize = 0
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    d: Usize = 0
+    if c >= '0' and c <= '9'
+      d = (c - '0').to_usize
+    elsif c >= 'a' and c <= 'f'
+      d = (c - 'a' + 10).to_usize
+    elsif c >= 'A' and c <= 'F'
+      d = (c - 'A' + 10).to_usize
+    else
+      return nil
+    end
+    acc = acc * 16 + d
+    i += 1
+  end
+  acc
+end
+
+def decode_chunked_body(raw: String) -> Result[String, String]
+  out = Array[U8].new()
+  pos: Usize = 0
+  while pos < raw.len
+    crlf = chat_template.index_of_from(raw, "\r\n", pos)
+    if crlf == nil
+      return Result[String, String].err("truncated chunk header")
+    end
+    sz_opt = parse_hex_usize(raw.slice(pos, crlf).to_string)
+    if sz_opt == nil
+      return Result[String, String].err("invalid chunk size")
+    end
+    pos = crlf + 2
+    if sz_opt == 0
+      return Result[String, String].ok(out.as_slice.to_string)
+    end
+    if pos + sz_opt > raw.len
+      return Result[String, String].err("truncated chunk payload")
+    end
+    k: Usize = 0
+    while k < sz_opt
+      out.push(raw[pos + k])
+      k += 1
+    end
+    pos += sz_opt
+    if pos + 2 <= raw.len and raw[pos] == 13 and raw[pos + 1] == 10
+      pos += 2
+    end
+  end
+  Result[String, String].ok(out.as_slice.to_string)
+end
+
+def read_http_request(stream: net.TcpStream) -> Result[HttpRequest?, String]
+  raw = Array[U8].new()
+  tmp = Heap.alloc_slice[U8](16384)
+  defer Heap.free_slice(tmp)
+  bstart: I64 = -1
+  while bstart < 0
+    n = stream.read_bytes(tmp)?
+    if n == 0
+      if raw.len == 0
+        return Result[HttpRequest?, String].ok(nil)
+      end
+      return Result[HttpRequest?, String].err("incomplete HTTP headers")
+    end
+    i: Usize = 0
+    while i < n
+      raw.push(tmp[i])
+      i += 1
+    end
+    bstart = find_crlf2(raw)
+    if bstart < 0 and raw.len > 65536
+      return Result[HttpRequest?, String].err("HTTP headers too large")
+    end
+  end
+
+  hdr_str = raw.as_slice.slice(0, (bstart - 4).to_usize).to_string
+  lines = str.split(hdr_str, '\n')
+  if lines.len == 0
+    return Result[HttpRequest?, String].err("empty HTTP request")
+  end
+  req_line = str.trim_right(lines[0], "\r")
+  parts = str.fields(req_line)
+  if parts.len < 2
+    return Result[HttpRequest?, String].err("malformed HTTP request line")
+  end
+  method = str.to_upper(parts[0])
+  raw_target = parts[1]
+  req_path = raw_target
+  qidx = str.index_of(raw_target, "?")
+  if qidx != nil
+    req_path = raw_target.slice(0, qidx).to_string
+  end
+
+  hdrs = map.StrMap.new()
+  li: Usize = 1
+  while li < lines.len
+    ln = str.trim_right(lines[li], "\r")
+    colon = str.index_of(ln, ":")
+    if colon != nil and colon > 0
+      k = str.to_lower(str.trim(ln.slice(0, colon).to_string))
+      v = str.trim(ln.slice(colon + 1, ln.len).to_string)
+      hdrs.set(k, v)
+    end
+    li += 1
+  end
+
+  body_bytes = Array[U8].new()
+  bi = bstart.to_usize
+  while bi < raw.len
+    body_bytes.push(raw[bi])
+    bi += 1
+  end
+
+  max_body: Usize = 33554432
+  te = str.to_lower(hdrs.get("transfer-encoding") ?? "")
+  if str.contains(te, "chunked")
+    while body_bytes.len < max_body
+      cur_s = body_bytes.as_slice.to_string
+      if str.contains(cur_s, "\r\n0\r\n\r\n") or str.starts_with(cur_s, "0\r\n\r\n")
+        break
+      end
+      n = stream.read_bytes(tmp)?
+      if n == 0
+        break
+      end
+      i: Usize = 0
+      while i < n
+        body_bytes.push(tmp[i])
+        i += 1
+      end
+    end
+    decoded = decode_chunked_body(body_bytes.as_slice.to_string)?
+    return Result[HttpRequest?, String].ok(HttpRequest.new(method, req_path, raw_target, hdrs, decoded))
+  end
+
+  cl_opt = str.parse_u64(hdrs.get("content-length") ?? "0")
+  cl: Usize = 0
+  if cl_opt != nil
+    cl = cl_opt.to_usize
+  end
+  if cl > max_body
+    return Result[HttpRequest?, String].err("request body exceeds 32 MiB limit")
+  end
+  while body_bytes.len < cl
+    n = stream.read_bytes(tmp)?
+    if n == 0
+      return Result[HttpRequest?, String].err("truncated HTTP request body")
+    end
+    i: Usize = 0
+    while i < n and body_bytes.len < cl
+      body_bytes.push(tmp[i])
+      i += 1
+    end
+  end
+  body_str = ""
+  if cl > 0
+    body_str = body_bytes.as_slice.slice(0, cl).to_string
+  end
+  Result[HttpRequest?, String].ok(HttpRequest.new(method, req_path, raw_target, hdrs, body_str))
+end
+
+def cors_headers_block() -> String
+  "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, OpenAI-Beta\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+end
+
+def send_json(stream: net.TcpStream, status: I32, reason: String, body_json: String) -> Void
+  resp = "HTTP/1.1 #{status} #{reason}\r\nContent-Type: application/json\r\nContent-Length: #{body_json.len}\r\n#{cors_headers_block()}Connection: close\r\n\r\n#{body_json}"
+  _ = stream.write_str(resp)
+end
+
+def send_no_content(stream: net.TcpStream) -> Void
+  resp = "HTTP/1.1 204 No Content\r\n#{cors_headers_block()}Content-Length: 0\r\nConnection: close\r\n\r\n"
+  _ = stream.write_str(resp)
+end
+
+def send_error(stream: net.TcpStream, status: I32, reason: String, msg: String, err_type: String = "invalid_request_error") -> Void
+  err_obj = json.j_obj([
+    json.JsonField.new("error", json.j_obj([
+      json.JsonField.new("message", json.j_str(msg)),
+      json.JsonField.new("type", json.j_str(err_type)),
+      json.JsonField.new("code", json.j_null())
+    ]))
+  ])
+  send_json(stream, status, reason, json.stringify(err_obj))
+end
+
+def send_sse_headers(stream: net.TcpStream) -> Bool
+  hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\n#{cors_headers_block()}Connection: close\r\n\r\n"
+  match stream.write_str(hdr)
+  when .ok(_)
+    true
+  when .err(_)
+    false
+  end
+end
+
+def send_sse_data(stream: net.TcpStream, payload: String) -> Bool
+  match stream.write_str("data: #{payload}\n\n")
+  when .ok(_)
+    true
+  when .err(_)
+    false
+  end
+end
+
+def send_sse_event(stream: net.TcpStream, ev_name: String, payload: String) -> Bool
+  match stream.write_str("event: #{ev_name}\ndata: #{payload}\n\n")
+  when .ok(_)
+    true
+  when .err(_)
+    false
+  end
+end
+
+def check_auth(st: ServerState, req: HttpRequest) -> Bool
+  if st.cfg.api_key.len == 0
+    return true
+  end
+  auth = req.header("authorization") ?? ""
+  expected = "Bearer #{st.cfg.api_key}"
+  auth == expected
+end
+
+def obj_get_f64_or(root: json.JsonValue, key: String, fallback: F64) -> F64
+  v = json.obj_get(root, key)
+  if v == nil
+    return fallback
+  end
+  json.as_f64(v) ?? fallback
+end
+
+def parse_gen_params_common(root: json.JsonValue, cfg: ServerConfig, max_tok_key: String) -> chat_template.GenParams
+  temp = obj_get_f64_or(root, "temperature", cfg.default_temp)
+  top_p = obj_get_f64_or(root, "top_p", cfg.default_top_p)
+  top_k = cfg.default_top_k
+  tk_opt = json.obj_get_i64(root, "top_k")
+  if tk_opt != nil and tk_opt > 0
+    top_k = tk_opt.to_usize
+  end
+  max_tok = cfg.default_max_tokens
+  mt_opt = json.obj_get_i64(root, max_tok_key)
+  if mt_opt == nil and max_tok_key == "max_tokens"
+    mt_opt = json.obj_get_i64(root, "max_completion_tokens")
+  end
+  if mt_opt != nil and mt_opt > 0
+    max_tok = mt_opt.to_usize
+  end
+  seed: U64 = 0
+  sd_opt = json.obj_get_i64(root, "seed")
+  if sd_opt != nil and sd_opt >= 0
+    seed = sd_opt.to_u64
+  end
+  stops = chat_template.parse_stop_sequences(json.obj_get(root, "stop"))
+  chat_template.GenParams.new(temp, top_p, top_k, max_tok, seed, stops, cfg.no_think)
+end
+
+def tool_calls_to_openai_json(calls: Array[chat_template.ToolCall]) -> json.JsonValue
+  arr = Array[json.JsonValue].new()
+  for tc in calls
+    arr.push(json.j_obj([
+      json.JsonField.new("id", json.j_str(tc.id)),
+      json.JsonField.new("type", json.j_str("function")),
+      json.JsonField.new("function", json.j_obj([
+        json.JsonField.new("name", json.j_str(tc.name)),
+        json.JsonField.new("arguments", json.j_str(tc.arguments))
+      ]))
+    ]))
+  end
+  json.j_arr(arr)
+end
+
+def build_chat_usage_json(out: chat_template.GenOutcome) -> json.JsonValue
+  json.j_obj([
+    json.JsonField.new("prompt_tokens", json.j_int(out.prompt_tokens.to_i64)),
+    json.JsonField.new("completion_tokens", json.j_int(out.generated_tokens.to_i64)),
+    json.JsonField.new("total_tokens", json.j_int((out.prompt_tokens + out.generated_tokens).to_i64)),
+    json.JsonField.new("prompt_tokens_details", json.j_obj([
+      json.JsonField.new("cached_tokens", json.j_int(out.cached_tokens.to_i64))
+    ]))
+  ])
+end
+
+def build_chat_chunk_json(cid: String, created: I64, model_name: String, delta_fields: Array[json.JsonField], finish_reason: String?) -> String
+  fr_v = json.j_null()
+  if finish_reason != nil
+    fr_v = json.j_str(finish_reason)
+  end
+  obj = json.j_obj([
+    json.JsonField.new("id", json.j_str(cid)),
+    json.JsonField.new("object", json.j_str("chat.completion.chunk")),
+    json.JsonField.new("created", json.j_int(created)),
+    json.JsonField.new("model", json.j_str(model_name)),
+    json.JsonField.new("choices", json.j_arr([
+      json.j_obj([
+        json.JsonField.new("index", json.j_int(0)),
+        json.JsonField.new("delta", json.j_obj(delta_fields)),
+        json.JsonField.new("finish_reason", fr_v)
+      ])
+    ]))
+  ])
+  json.stringify(obj)
+end
+
+# Filter that streams prose normally while holding back <tool_call> XML blocks when tools are active.
+class ToolTagStreamGuard
+  active: Bool
+  in_tool_block: Bool
+  buf: String
+  captured_tools: String
+
+  def initialize(@active: Bool)
+    @in_tool_block = false
+    @buf = ""
+    @captured_tools = ""
+  end
+
+  def push(piece: String) -> String
+    if !@active
+      return piece
+    end
+    if @in_tool_block
+      @captured_tools = @captured_tools + piece
+      return ""
+    end
+    @buf = @buf + piece
+    op = chat_template.index_of_from(@buf, "<tool_call>", 0)
+    if op == nil
+      op = chat_template.index_of_from(@buf, "<|tool_call|>", 0)
+    end
+    if op != nil
+      @in_tool_block = true
+      emit = @buf.slice(0, op).to_string
+      @captured_tools = @buf.slice(op, @buf.len).to_string
+      @buf = ""
+      return emit
+    end
+    h1 = chat_template.partial_suffix_len(@buf, "<tool_call>")
+    h2 = chat_template.partial_suffix_len(@buf, "<|tool_call|>")
+    hold = h1
+    if h2 > hold
+      hold = h2
+    end
+    emit_len = @buf.len - hold
+    if emit_len == 0
+      return ""
+    end
+    emit = @buf.slice(0, emit_len).to_string
+    @buf = @buf.slice(emit_len, @buf.len).to_string
+    emit
+  end
+
+  def flush_visible() -> String
+    if @in_tool_block
+      return ""
+    end
+    rem = @buf
+    @buf = ""
+    rem
+  end
+end
+
+def handle_health(st: ServerState, stream: net.TcpStream) -> Void
+  obj = json.j_obj([
+    json.JsonField.new("status", json.j_str("ok")),
+    json.JsonField.new("model", json.j_str(st.backend.model_id)),
+    json.JsonField.new("arch", json.j_str(st.backend.arch_name)),
+    json.JsonField.new("quant", json.j_str(st.backend.quant_name)),
+    json.JsonField.new("ctx", json.j_int(st.backend.max_ctx.to_i64)),
+    json.JsonField.new("cached_tokens", json.j_int(st.backend.last_cached_tokens.to_i64))
+  ])
+  send_json(stream, 200, "OK", json.stringify(obj))
+end
+
+def handle_models(st: ServerState, stream: net.TcpStream) -> Void
+  now_s = time.now_ms() / 1000
+  data = Array[json.JsonValue].new()
+  data.push(json.j_obj([
+    json.JsonField.new("id", json.j_str(st.backend.model_id)),
+    json.JsonField.new("object", json.j_str("model")),
+    json.JsonField.new("created", json.j_int(now_s)),
+    json.JsonField.new("owned_by", json.j_str("hlinfer"))
+  ]))
+  if st.backend.alias_id.len > 0 and st.backend.alias_id != st.backend.model_id
+    data.push(json.j_obj([
+      json.JsonField.new("id", json.j_str(st.backend.alias_id)),
+      json.JsonField.new("object", json.j_str("model")),
+      json.JsonField.new("created", json.j_int(now_s)),
+      json.JsonField.new("owned_by", json.j_str("hlinfer"))
+    ]))
+  end
+  obj = json.j_obj([
+    json.JsonField.new("object", json.j_str("list")),
+    json.JsonField.new("data", json.j_arr(data))
+  ])
+  send_json(stream, 200, "OK", json.stringify(obj))
+end
+
+class ChatStreamState
+  client_ok: Bool
+
+  def initialize()
+    @client_ok = true
+  end
+end
+
+class RespStreamState
+  msg_opened: Bool
+  out_idx: I64
+  msg_out_idx: I64
+  acc_text: String
+  client_ok: Bool
+
+  def initialize()
+    @msg_opened = false
+    @out_idx = 0
+    @msg_out_idx = 0
+    @acc_text = ""
+    @client_ok = true
+  end
+end
+
+def handle_chat_completions(st: ServerState, req: HttpRequest, stream: net.TcpStream) -> Void
+  root = match json.parse(req.body)
+  when .ok(v)
+    v
+  when .err(e)
+    send_error(stream, 400, "Bad Request", "invalid JSON body: #{e}")
+    return
+  end
+
+  msgs_v = json.obj_get(root, "messages")
+  msgs_arr: Array[json.JsonValue]? = nil
+  if msgs_v != nil
+    msgs_arr = json.as_arr(msgs_v)
+  end
+  if msgs_arr == nil or msgs_arr.len == 0
+    send_error(stream, 400, "Bad Request", "'messages' must be a non-empty array")
+    return
+  end
+  messages = chat_template.parse_openai_chat_messages(msgs_arr)
+
+  tools = Array[chat_template.ToolDef].new()
+  tc_choice = json.obj_get_str(root, "tool_choice") ?? "auto"
+  if tc_choice != "none"
+    tv = json.obj_get(root, "tools")
+    if tv != nil
+      tarr = json.as_arr(tv)
+      if tarr != nil
+        tools = chat_template.parse_tools_json(tarr)
+      end
+    end
+  end
+
+  model_name = json.obj_get_str(root, "model") ?? st.backend.model_id
+  if model_name.len == 0
+    model_name = st.backend.model_id
+  end
+  do_stream = json.obj_get_bool(root, "stream") ?? false
+  include_usage = false
+  so_v = json.obj_get(root, "stream_options")
+  if so_v != nil
+    include_usage = json.obj_get_bool(so_v, "include_usage") ?? false
+  end
+  params = parse_gen_params_common(root, st.cfg, "max_tokens")
+  cid = st.next_id("chatcmpl-hlinfer-")
+  created = time.now_ms() / 1000
+
+  if !do_stream
+    res = st.backend.generate(messages, tools, params, fn(_p: String) -> Bool do true end)
+    match res
+    when .err(e)
+      send_error(stream, 500, "Internal Server Error", e, "server_error")
+    when .ok(out)
+      parsed = chat_template.parse_tool_calls(out.text, "call_")
+      msg_fields = Array[json.JsonField].new()
+      msg_fields.push(json.JsonField.new("role", json.j_str("assistant")))
+      if parsed.tool_calls.len > 0 and parsed.content.len == 0
+        msg_fields.push(json.JsonField.new("content", json.j_null()))
+      else
+        msg_fields.push(json.JsonField.new("content", json.j_str(parsed.content)))
+      end
+      if parsed.reasoning.len > 0
+        msg_fields.push(json.JsonField.new("reasoning_content", json.j_str(parsed.reasoning)))
+      end
+      if parsed.tool_calls.len > 0
+        msg_fields.push(json.JsonField.new("tool_calls", tool_calls_to_openai_json(parsed.tool_calls)))
+      end
+      fr = out.stop_reason
+      if parsed.tool_calls.len > 0
+        fr = "tool_calls"
+      end
+      body_obj = json.j_obj([
+        json.JsonField.new("id", json.j_str(cid)),
+        json.JsonField.new("object", json.j_str("chat.completion")),
+        json.JsonField.new("created", json.j_int(created)),
+        json.JsonField.new("model", json.j_str(model_name)),
+        json.JsonField.new("choices", json.j_arr([
+          json.j_obj([
+            json.JsonField.new("index", json.j_int(0)),
+            json.JsonField.new("message", json.j_obj(msg_fields)),
+            json.JsonField.new("finish_reason", json.j_str(fr))
+          ])
+        ])),
+        json.JsonField.new("usage", build_chat_usage_json(out))
+      ])
+      send_json(stream, 200, "OK", json.stringify(body_obj))
+      server_log(st.cfg, "[chat] #{out.generated_tokens} tok · cached #{out.cached_tokens}/#{out.prompt_tokens} · #{out.tok_per_sec} tok/s")
+    end
+    return
+  end
+
+  if !send_sse_headers(stream)
+    return
+  end
+  _ = send_sse_data(stream, build_chat_chunk_json(cid, created, model_name, [
+    json.JsonField.new("role", json.j_str("assistant"))
+  ], nil))
+
+  think_p = chat_template.ThinkStreamParser.new()
+  tool_guard = ToolTagStreamGuard.new(tools.len > 0)
+  cs = ChatStreamState.new()
+
+  res = st.backend.generate(messages, tools, params, fn(piece: String) -> Bool do
+    td = think_p.push(piece)
+    if td.reasoning.len > 0
+      if !send_sse_data(stream, build_chat_chunk_json(cid, created, model_name, [
+        json.JsonField.new("reasoning_content", json.j_str(td.reasoning))
+      ], nil))
+        cs.client_ok = false
+        return false
+      end
+    end
+    if td.content.len > 0
+      vis = tool_guard.push(td.content)
+      if vis.len > 0
+        if !send_sse_data(stream, build_chat_chunk_json(cid, created, model_name, [
+          json.JsonField.new("content", json.j_str(vis))
+        ], nil))
+          cs.client_ok = false
+          return false
+        end
+      end
+    end
+    true
+  end)
+
+  match res
+  when .err(e)
+    err_chunk = json.stringify(json.j_obj([
+      json.JsonField.new("error", json.j_obj([json.JsonField.new("message", json.j_str(e))]))
+    ]))
+    _ = send_sse_data(stream, err_chunk)
+    _ = send_sse_data(stream, "[DONE]")
+  when .ok(out)
+    if cs.client_ok
+      td_end = think_p.flush()
+      if td_end.reasoning.len > 0
+        _ = send_sse_data(stream, build_chat_chunk_json(cid, created, model_name, [
+          json.JsonField.new("reasoning_content", json.j_str(td_end.reasoning))
+        ], nil))
+      end
+      if td_end.content.len > 0
+        vis = tool_guard.push(td_end.content)
+        if vis.len > 0
+          _ = send_sse_data(stream, build_chat_chunk_json(cid, created, model_name, [
+            json.JsonField.new("content", json.j_str(vis))
+          ], nil))
+        end
+      end
+      vis_tail = tool_guard.flush_visible()
+      if vis_tail.len > 0
+        _ = send_sse_data(stream, build_chat_chunk_json(cid, created, model_name, [
+          json.JsonField.new("content", json.j_str(vis_tail))
+        ], nil))
+      end
+
+      parsed_tc = chat_template.parse_tool_calls(tool_guard.captured_tools, "call_")
+      if parsed_tc.tool_calls.len > 0
+        ti: Usize = 0
+        while ti < parsed_tc.tool_calls.len
+          tc = parsed_tc.tool_calls[ti]
+          tc_delta = json.j_arr([
+            json.j_obj([
+              json.JsonField.new("index", json.j_int(ti.to_i64)),
+              json.JsonField.new("id", json.j_str(tc.id)),
+              json.JsonField.new("type", json.j_str("function")),
+              json.JsonField.new("function", json.j_obj([
+                json.JsonField.new("name", json.j_str(tc.name)),
+                json.JsonField.new("arguments", json.j_str(tc.arguments))
+              ]))
+            ])
+          ])
+          _ = send_sse_data(stream, build_chat_chunk_json(cid, created, model_name, [
+            json.JsonField.new("tool_calls", tc_delta)
+          ], nil))
+          ti += 1
+        end
+      elsif tool_guard.captured_tools.len > 0
+        _ = send_sse_data(stream, build_chat_chunk_json(cid, created, model_name, [
+          json.JsonField.new("content", json.j_str(tool_guard.captured_tools))
+        ], nil))
+      end
+
+      fr = out.stop_reason
+      if parsed_tc.tool_calls.len > 0
+        fr = "tool_calls"
+      end
+      _ = send_sse_data(stream, build_chat_chunk_json(cid, created, model_name, Array[json.JsonField].new(), fr))
+      if include_usage
+        usage_chunk = json.stringify(json.j_obj([
+          json.JsonField.new("id", json.j_str(cid)),
+          json.JsonField.new("object", json.j_str("chat.completion.chunk")),
+          json.JsonField.new("created", json.j_int(created)),
+          json.JsonField.new("model", json.j_str(model_name)),
+          json.JsonField.new("choices", json.j_arr(Array[json.JsonValue].new())),
+          json.JsonField.new("usage", build_chat_usage_json(out))
+        ]))
+        _ = send_sse_data(stream, usage_chunk)
+      end
+      _ = send_sse_data(stream, "[DONE]")
+    end
+    server_log(st.cfg, "[chat/sse] #{out.generated_tokens} tok · cached #{out.cached_tokens}/#{out.prompt_tokens}")
+  end
+end
+
+def build_responses_usage_json(out: chat_template.GenOutcome) -> json.JsonValue
+  json.j_obj([
+    json.JsonField.new("input_tokens", json.j_int(out.prompt_tokens.to_i64)),
+    json.JsonField.new("input_tokens_details", json.j_obj([
+      json.JsonField.new("cached_tokens", json.j_int(out.cached_tokens.to_i64))
+    ])),
+    json.JsonField.new("output_tokens", json.j_int(out.generated_tokens.to_i64)),
+    json.JsonField.new("output_tokens_details", json.j_obj([
+      json.JsonField.new("reasoning_tokens", json.j_int(0))
+    ])),
+    json.JsonField.new("total_tokens", json.j_int((out.prompt_tokens + out.generated_tokens).to_i64))
+  ])
+end
+
+def build_responses_msg_item(msg_id: String, status: String, text: String) -> json.JsonValue
+  content_arr = Array[json.JsonValue].new()
+  if status == "completed" or text.len > 0
+    content_arr.push(json.j_obj([
+      json.JsonField.new("type", json.j_str("output_text")),
+      json.JsonField.new("text", json.j_str(text)),
+      json.JsonField.new("annotations", json.j_arr(Array[json.JsonValue].new()))
+    ]))
+  end
+  json.j_obj([
+    json.JsonField.new("id", json.j_str(msg_id)),
+    json.JsonField.new("type", json.j_str("message")),
+    json.JsonField.new("status", json.j_str(status)),
+    json.JsonField.new("role", json.j_str("assistant")),
+    json.JsonField.new("content", json.j_arr(content_arr))
+  ])
+end
+
+def build_responses_fc_item(fc_id: String, status: String, call_id: String, name: String, args_s: String) -> json.JsonValue
+  json.j_obj([
+    json.JsonField.new("id", json.j_str(fc_id)),
+    json.JsonField.new("type", json.j_str("function_call")),
+    json.JsonField.new("status", json.j_str(status)),
+    json.JsonField.new("call_id", json.j_str(call_id)),
+    json.JsonField.new("name", json.j_str(name)),
+    json.JsonField.new("arguments", json.j_str(args_s))
+  ])
+end
+
+def build_responses_envelope(resp_id: String, created_at: I64, status: String, model_name: String, output_items: Array[json.JsonValue], output_text: String, usage_v: json.JsonValue?) -> json.JsonValue
+  fields = Array[json.JsonField].new()
+  fields.push(json.JsonField.new("id", json.j_str(resp_id)))
+  fields.push(json.JsonField.new("object", json.j_str("response")))
+  fields.push(json.JsonField.new("created_at", json.j_int(created_at)))
+  fields.push(json.JsonField.new("status", json.j_str(status)))
+  fields.push(json.JsonField.new("model", json.j_str(model_name)))
+  fields.push(json.JsonField.new("output", json.j_arr(output_items)))
+  fields.push(json.JsonField.new("output_text", json.j_str(output_text)))
+  if usage_v != nil
+    fields.push(json.JsonField.new("usage", usage_v))
+  end
+  json.j_obj(fields)
+end
+
+def handle_responses(st: ServerState, req: HttpRequest, stream: net.TcpStream) -> Void
+  root = match json.parse(req.body)
+  when .ok(v)
+    v
+  when .err(e)
+    send_error(stream, 400, "Bad Request", "invalid JSON body: #{e}")
+    return
+  end
+
+  instructions = json.obj_get_str(root, "instructions") ?? ""
+  input_v = json.obj_get(root, "input")
+  messages = chat_template.responses_input_to_messages(instructions, input_v)
+  if messages.len == 0
+    send_error(stream, 400, "Bad Request", "'input' must be provided")
+    return
+  end
+
+  tools = Array[chat_template.ToolDef].new()
+  tc_choice = json.obj_get_str(root, "tool_choice") ?? "auto"
+  if tc_choice != "none"
+    tv = json.obj_get(root, "tools")
+    if tv != nil
+      tarr = json.as_arr(tv)
+      if tarr != nil
+        tools = chat_template.parse_tools_json(tarr)
+      end
+    end
+  end
+
+  model_name = json.obj_get_str(root, "model") ?? st.backend.model_id
+  if model_name.len == 0
+    model_name = st.backend.model_id
+  end
+  do_stream = json.obj_get_bool(root, "stream") ?? false
+  params = parse_gen_params_common(root, st.cfg, "max_output_tokens")
+  resp_id = st.next_id("resp_hlinfer_")
+  created_at = time.now_ms() / 1000
+
+  if !do_stream
+    res = st.backend.generate(messages, tools, params, fn(_p: String) -> Bool do true end)
+    match res
+    when .err(e)
+      send_error(stream, 500, "Internal Server Error", e, "server_error")
+    when .ok(out)
+      parsed = chat_template.parse_tool_calls(out.text, "call_")
+      out_items = Array[json.JsonValue].new()
+      if parsed.reasoning.len > 0
+        rs_id = st.next_id("rs_hlinfer_")
+        out_items.push(json.j_obj([
+          json.JsonField.new("id", json.j_str(rs_id)),
+          json.JsonField.new("type", json.j_str("reasoning")),
+          json.JsonField.new("status", json.j_str("completed")),
+          json.JsonField.new("summary", json.j_arr([
+            json.j_obj([
+              json.JsonField.new("type", json.j_str("summary_text")),
+              json.JsonField.new("text", json.j_str(parsed.reasoning))
+            ])
+          ]))
+        ]))
+      end
+      if parsed.content.len > 0 or parsed.tool_calls.len == 0
+        msg_id = st.next_id("msg_hlinfer_")
+        out_items.push(build_responses_msg_item(msg_id, "completed", parsed.content))
+      end
+      for tc in parsed.tool_calls
+        fc_id = st.next_id("fc_hlinfer_")
+        out_items.push(build_responses_fc_item(fc_id, "completed", tc.id, tc.name, tc.arguments))
+      end
+      env_obj = build_responses_envelope(resp_id, created_at, "completed", model_name, out_items, parsed.content, build_responses_usage_json(out))
+      send_json(stream, 200, "OK", json.stringify(env_obj))
+      server_log(st.cfg, "[responses] #{out.generated_tokens} tok · cached #{out.cached_tokens}/#{out.prompt_tokens}")
+    end
+    return
+  end
+
+  if !send_sse_headers(stream)
+    return
+  end
+
+  empty_out = Array[json.JsonValue].new()
+  init_resp = build_responses_envelope(resp_id, created_at, "in_progress", model_name, empty_out, "", nil)
+  _ = send_sse_event(stream, "response.created", json.stringify(json.j_obj([
+    json.JsonField.new("type", json.j_str("response.created")),
+    json.JsonField.new("response", init_resp)
+  ])))
+  _ = send_sse_event(stream, "response.in_progress", json.stringify(json.j_obj([
+    json.JsonField.new("type", json.j_str("response.in_progress")),
+    json.JsonField.new("response", init_resp)
+  ])))
+
+  msg_id = st.next_id("msg_hlinfer_")
+  rs = RespStreamState.new()
+  think_p = chat_template.ThinkStreamParser.new()
+  tool_guard = ToolTagStreamGuard.new(tools.len > 0)
+
+  res = st.backend.generate(messages, tools, params, fn(piece: String) -> Bool do
+    td = think_p.push(piece)
+    if td.content.len > 0
+      vis = tool_guard.push(td.content)
+      if vis.len > 0
+        if !rs.msg_opened
+          rs.msg_opened = true
+          rs.msg_out_idx = rs.out_idx
+          rs.out_idx += 1
+          _ = send_sse_event(stream, "response.output_item.added", json.stringify(json.j_obj([
+            json.JsonField.new("type", json.j_str("response.output_item.added")),
+            json.JsonField.new("output_index", json.j_int(rs.msg_out_idx)),
+            json.JsonField.new("item", build_responses_msg_item(msg_id, "in_progress", ""))
+          ])))
+          _ = send_sse_event(stream, "response.content_part.added", json.stringify(json.j_obj([
+            json.JsonField.new("type", json.j_str("response.content_part.added")),
+            json.JsonField.new("item_id", json.j_str(msg_id)),
+            json.JsonField.new("output_index", json.j_int(rs.msg_out_idx)),
+            json.JsonField.new("content_index", json.j_int(0)),
+            json.JsonField.new("part", json.j_obj([
+              json.JsonField.new("type", json.j_str("output_text")),
+              json.JsonField.new("text", json.j_str("")),
+              json.JsonField.new("annotations", json.j_arr(Array[json.JsonValue].new()))
+            ]))
+          ])))
+        end
+        rs.acc_text = rs.acc_text + vis
+        if !send_sse_event(stream, "response.output_text.delta", json.stringify(json.j_obj([
+          json.JsonField.new("type", json.j_str("response.output_text.delta")),
+          json.JsonField.new("item_id", json.j_str(msg_id)),
+          json.JsonField.new("output_index", json.j_int(rs.msg_out_idx)),
+          json.JsonField.new("content_index", json.j_int(0)),
+          json.JsonField.new("delta", json.j_str(vis))
+        ])))
+          rs.client_ok = false
+          return false
+        end
+      end
+    end
+    true
+  end)
+
+  match res
+  when .err(e)
+    _ = send_sse_event(stream, "response.failed", json.stringify(json.j_obj([
+      json.JsonField.new("type", json.j_str("response.failed")),
+      json.JsonField.new("error", json.j_obj([json.JsonField.new("message", json.j_str(e))]))
+    ])))
+  when .ok(out)
+    if rs.client_ok
+      td_end = think_p.flush()
+      rem_vis = ""
+      if td_end.content.len > 0
+        rem_vis = tool_guard.push(td_end.content)
+      end
+      rem_vis = rem_vis + tool_guard.flush_visible()
+      parsed_tc = chat_template.parse_tool_calls(tool_guard.captured_tools, "call_")
+      if parsed_tc.tool_calls.len == 0 and tool_guard.captured_tools.len > 0
+        rem_vis = rem_vis + tool_guard.captured_tools
+      end
+      if rem_vis.len > 0
+        if !rs.msg_opened
+          rs.msg_opened = true
+          rs.msg_out_idx = rs.out_idx
+          rs.out_idx += 1
+          _ = send_sse_event(stream, "response.output_item.added", json.stringify(json.j_obj([
+            json.JsonField.new("type", json.j_str("response.output_item.added")),
+            json.JsonField.new("output_index", json.j_int(rs.msg_out_idx)),
+            json.JsonField.new("item", build_responses_msg_item(msg_id, "in_progress", ""))
+          ])))
+          _ = send_sse_event(stream, "response.content_part.added", json.stringify(json.j_obj([
+            json.JsonField.new("type", json.j_str("response.content_part.added")),
+            json.JsonField.new("item_id", json.j_str(msg_id)),
+            json.JsonField.new("output_index", json.j_int(rs.msg_out_idx)),
+            json.JsonField.new("content_index", json.j_int(0)),
+            json.JsonField.new("part", json.j_obj([
+              json.JsonField.new("type", json.j_str("output_text")),
+              json.JsonField.new("text", json.j_str("")),
+              json.JsonField.new("annotations", json.j_arr(Array[json.JsonValue].new()))
+            ]))
+          ])))
+        end
+        rs.acc_text = rs.acc_text + rem_vis
+        _ = send_sse_event(stream, "response.output_text.delta", json.stringify(json.j_obj([
+          json.JsonField.new("type", json.j_str("response.output_text.delta")),
+          json.JsonField.new("item_id", json.j_str(msg_id)),
+          json.JsonField.new("output_index", json.j_int(rs.msg_out_idx)),
+          json.JsonField.new("content_index", json.j_int(0)),
+          json.JsonField.new("delta", json.j_str(rem_vis))
+        ])))
+      end
+
+      completed_items = Array[json.JsonValue].new()
+      if rs.msg_opened
+        part_done = json.j_obj([
+          json.JsonField.new("type", json.j_str("output_text")),
+          json.JsonField.new("text", json.j_str(rs.acc_text)),
+          json.JsonField.new("annotations", json.j_arr(Array[json.JsonValue].new()))
+        ])
+        msg_done = build_responses_msg_item(msg_id, "completed", rs.acc_text)
+        _ = send_sse_event(stream, "response.output_text.done", json.stringify(json.j_obj([
+          json.JsonField.new("type", json.j_str("response.output_text.done")),
+          json.JsonField.new("item_id", json.j_str(msg_id)),
+          json.JsonField.new("output_index", json.j_int(rs.msg_out_idx)),
+          json.JsonField.new("content_index", json.j_int(0)),
+          json.JsonField.new("text", json.j_str(rs.acc_text))
+        ])))
+        _ = send_sse_event(stream, "response.content_part.done", json.stringify(json.j_obj([
+          json.JsonField.new("type", json.j_str("response.content_part.done")),
+          json.JsonField.new("item_id", json.j_str(msg_id)),
+          json.JsonField.new("output_index", json.j_int(rs.msg_out_idx)),
+          json.JsonField.new("content_index", json.j_int(0)),
+          json.JsonField.new("part", part_done)
+        ])))
+        _ = send_sse_event(stream, "response.output_item.done", json.stringify(json.j_obj([
+          json.JsonField.new("type", json.j_str("response.output_item.done")),
+          json.JsonField.new("output_index", json.j_int(rs.msg_out_idx)),
+          json.JsonField.new("item", msg_done)
+        ])))
+        completed_items.push(msg_done)
+      end
+
+      for tc in parsed_tc.tool_calls
+        fc_id = st.next_id("fc_hlinfer_")
+        fc_idx = rs.out_idx
+        rs.out_idx += 1
+        fc_added = build_responses_fc_item(fc_id, "in_progress", tc.id, tc.name, "")
+        fc_done = build_responses_fc_item(fc_id, "completed", tc.id, tc.name, tc.arguments)
+        _ = send_sse_event(stream, "response.output_item.added", json.stringify(json.j_obj([
+          json.JsonField.new("type", json.j_str("response.output_item.added")),
+          json.JsonField.new("output_index", json.j_int(fc_idx)),
+          json.JsonField.new("item", fc_added)
+        ])))
+        _ = send_sse_event(stream, "response.function_call_arguments.delta", json.stringify(json.j_obj([
+          json.JsonField.new("type", json.j_str("response.function_call_arguments.delta")),
+          json.JsonField.new("item_id", json.j_str(fc_id)),
+          json.JsonField.new("output_index", json.j_int(fc_idx)),
+          json.JsonField.new("delta", json.j_str(tc.arguments))
+        ])))
+        _ = send_sse_event(stream, "response.function_call_arguments.done", json.stringify(json.j_obj([
+          json.JsonField.new("type", json.j_str("response.function_call_arguments.done")),
+          json.JsonField.new("item_id", json.j_str(fc_id)),
+          json.JsonField.new("output_index", json.j_int(fc_idx)),
+          json.JsonField.new("arguments", json.j_str(tc.arguments))
+        ])))
+        _ = send_sse_event(stream, "response.output_item.done", json.stringify(json.j_obj([
+          json.JsonField.new("type", json.j_str("response.output_item.done")),
+          json.JsonField.new("output_index", json.j_int(fc_idx)),
+          json.JsonField.new("item", fc_done)
+        ])))
+        completed_items.push(fc_done)
+      end
+
+      final_resp = build_responses_envelope(resp_id, created_at, "completed", model_name, completed_items, rs.acc_text, build_responses_usage_json(out))
+      _ = send_sse_event(stream, "response.completed", json.stringify(json.j_obj([
+        json.JsonField.new("type", json.j_str("response.completed")),
+        json.JsonField.new("response", final_resp)
+      ])))
+    end
+    server_log(st.cfg, "[responses/sse] #{out.generated_tokens} tok · cached #{out.cached_tokens}/#{out.prompt_tokens}")
+  end
+end
+
+def dispatch_connection(st: ServerState, stream: net.TcpStream) -> Void
+  defer stream.close()
+  _ = stream.set_timeout_ms(60000)
+  req_opt = match read_http_request(stream)
+  when .err(e)
+    send_error(stream, 400, "Bad Request", e)
+    return
+  when .ok(r)
+    r
+  end
+  if req_opt == nil
+    return
+  end
+  req = req_opt
+  if req.method == "OPTIONS"
+    send_no_content(stream)
+    return
+  end
+  if req.method == "GET" and req.path == "/health"
+    handle_health(st, stream)
+    return
+  end
+  if !check_auth(st, req)
+    send_error(stream, 401, "Unauthorized", "invalid or missing bearer token", "authentication_error")
+    return
+  end
+  if req.method == "GET" and (req.path == "/v1/models" or req.path == "/models")
+    handle_models(st, stream)
+  elsif req.method == "POST" and (req.path == "/v1/chat/completions" or req.path == "/chat/completions")
+    handle_chat_completions(st, req, stream)
+  elsif req.method == "POST" and (req.path == "/v1/responses" or req.path == "/responses")
+    handle_responses(st, req, stream)
+  else
+    send_error(stream, 404, "Not Found", "unknown endpoint '#{req.method} #{req.path}'")
+  end
+end
+
+def serve_on_listener(listener: net.TcpListener, backend: chat_template.GenBackend, cfg: ServerConfig) -> Result[I32, String]
+  st = ServerState.new(backend, cfg)
+  actual_port = listener.local_port()
+  if !cfg.quiet
+    base = "http://#{cfg.host}:#{actual_port}/v1"
+    puts("hlinfer server listening on http://#{cfg.host}:#{actual_port} (model: #{backend.model_id}, ctx: #{backend.max_ctx})")
+    puts("  Endpoints: GET /health · GET /v1/models · POST /v1/chat/completions · POST /v1/responses")
+    puts("  OpenAI SDK: OPENAI_BASE_URL=#{base} OPENAI_API_KEY=local")
+    puts("  Codex CLI:  codex -c model_providers.hlinfer.name=hlinfer -c model_providers.hlinfer.base_url=#{base} -c model_providers.hlinfer.wire_api=responses -c model_provider=hlinfer -m #{backend.model_id}")
+  end
+  process.watch_interrupt()
+  handled: I64 = 0
+  while !process.interrupted()
+    if cfg.max_requests > 0 and handled >= cfg.max_requests
+      break
+    end
+    match listener.accept()
+    when .err(_)
+      if process.interrupted()
+        break
+      end
+      next
+    when .ok(conn)
+      dispatch_connection(st, conn)
+      handled += 1
+    end
+  end
+  Result[I32, String].ok(0)
+end
+
+def serve_http(backend: chat_template.GenBackend, cfg: ServerConfig) -> Result[I32, String]
+  listener = net.tcp_listen(cfg.host, cfg.port)?
+  defer listener.close()
+  serve_on_listener(listener, backend, cfg)
+end

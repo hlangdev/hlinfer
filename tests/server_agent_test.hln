@@ -1,0 +1,476 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+# Live loopback HTTP server integration tests (/health, /v1/models,
+# /v1/chat/completions, /v1/responses JSON + SSE + tool calls + real KV reuse)
+# and end-to-end coding agent tool-execution loop tests.
+
+import "std/fs" as fs
+import "std/json" as json
+import "std/net" as net
+import "std/path" as path
+import "std/result" as result
+import "std/str" as str
+import "std/test" as test
+import "std/thread" as thread
+import "hltensor" as hlt
+import "hltensor/model" as hlm
+import "hltensor/plane" as hlp
+import "../src/hlinfer" as inf
+import "../src/chat_template" as ct
+import "../src/tools" as tools
+import "../src/server" as srv
+import "../src/agent" as ag
+
+def cleanup_dir_sa(p: String) -> Void
+  _ = fs.remove_all(p)
+end
+
+def raw_http_exchange(port: U16, raw_req: String) -> String
+  conn = match net.tcp_connect_timeout("127.0.0.1", port, 5000)
+  when .ok(c)
+    c
+  when .err(e)
+    test.fail("tcp_connect failed: #{e}")
+    return ""
+  end
+  defer conn.close()
+  _ = conn.set_timeout_ms(10000)
+  _ = conn.write_str(raw_req)
+  out = Array[U8].new()
+  buf = Heap.alloc_slice[U8](8192)
+  defer Heap.free_slice(buf)
+  while true
+    match conn.read_bytes(buf)
+    when .err(_)
+      break
+    when .ok(n)
+      if n == 0
+        break
+      end
+      i: Usize = 0
+      while i < n
+        out.push(buf[i])
+        i += 1
+      end
+    end
+  end
+  out.as_slice.to_string
+end
+
+def http_body_of(raw_resp: String) -> String
+  idx = str.index_of(raw_resp, "\r\n\r\n")
+  if idx == nil
+    return ""
+  end
+  raw_resp.slice(idx + 4, raw_resp.len).to_string
+end
+
+def post_json_req(req_path: String, body: String, auth_hdr: String = "") -> String
+  "POST #{req_path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n#{auth_hdr}Content-Length: #{body.len}\r\nConnection: close\r\n\r\n#{body}"
+end
+
+def get_req(req_path: String, auth_hdr: String = "") -> String
+  "GET #{req_path} HTTP/1.1\r\nHost: 127.0.0.1\r\n#{auth_hdr}Connection: close\r\n\r\n"
+end
+
+def test_live_loopback_server_all_endpoints() -> Void
+  # Deterministic mock backend exercising full TCP, HTTP/1.1, JSON, SSE, <think>, and tool-call plumbing.
+  backend = ct.GenBackend.new(
+    "Qwen/Qwen2.5-Coder-7B-Instruct",
+    "qwen2.5-coder:7b",
+    "qwen2",
+    "Q4_K",
+    8192,
+    fn(messages: Array[ct.ChatMessage], tdefs: Array[ct.ToolDef], _params: ct.GenParams, on_piece: Fn(String) -> Bool) -> Result[ct.GenOutcome, String] do
+      reply = ""
+      if tdefs.len > 0
+        reply = "<think>Need to inspect file.</think>\nLet me check it.\n<tool_call>\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"Makefile\"}}\n</tool_call>"
+      else
+        last_txt = ""
+        if messages.len > 0
+          last_txt = messages[messages.len - 1].content
+        end
+        reply = "<think>Simple reply.</think>\nEcho: #{last_txt}"
+      end
+      # Stream in small slices to test streaming parsers across tag boundaries.
+      pos: Usize = 0
+      while pos < reply.len
+        nxt = pos + 5
+        if nxt > reply.len
+          nxt = reply.len
+        end
+        if !on_piece(reply.slice(pos, nxt).to_string)
+          break
+        end
+        pos = nxt
+      end
+      Result[ct.GenOutcome, String].ok(
+        ct.GenOutcome.new(reply, 42, 30, 12, 18, 2.5, 10.0, 180.0, "stop", 60, 8192)
+      )
+    end,
+    fn() -> Void do end
+  )
+
+  listener = match net.tcp_listen("127.0.0.1", 0)
+  when .ok(l)
+    l
+  when .err(e)
+    test.fail("tcp_listen ephemeral failed: #{e}")
+    return
+  end
+  defer listener.close()
+  port = listener.local_port()
+  test.assert(port > 0, "bound ephemeral port #{port}")
+
+  scfg = srv.ServerConfig.new("127.0.0.1", port, "secret-key", 0.2, 0.9, 40, 256, false, 8, true)
+  t = thread.spawn(fn() -> Void do
+    _ = srv.serve_on_listener(listener, backend, scfg)
+  end)
+
+  auth = "Authorization: Bearer secret-key\r\n"
+
+  # 1. GET /health (open without auth)
+  r_health = raw_http_exchange(port, get_req("/health"))
+  test.assert(str.starts_with(r_health, "HTTP/1.1 200 OK"), "GET /health 200")
+  h_json = match json.parse(http_body_of(r_health))
+  when .ok(v)
+    v
+  when .err(e)
+    test.fail("health json: #{e}")
+    json.j_null()
+  end
+  test.assert((json.obj_get_str(h_json, "status") ?? "") == "ok", "health status ok")
+  test.assert((json.obj_get_i64(h_json, "ctx") ?? 0) == 8192, "health ctx 8192")
+
+  # 2. GET /v1/models without auth -> 401
+  r_unauth = raw_http_exchange(port, get_req("/v1/models"))
+  test.assert(str.starts_with(r_unauth, "HTTP/1.1 401 Unauthorized"), "GET /v1/models requires bearer token")
+
+  # 3. GET /v1/models with auth -> 200 listing both model_id and alias
+  r_models = raw_http_exchange(port, get_req("/v1/models", auth))
+  test.assert(str.starts_with(r_models, "HTTP/1.1 200 OK"), "GET /v1/models 200")
+  m_body = http_body_of(r_models)
+  test.assert(str.contains(m_body, "Qwen/Qwen2.5-Coder-7B-Instruct") and str.contains(m_body, "qwen2.5-coder:7b"), "models lists repo and alias")
+
+  # 4. OPTIONS /v1/responses CORS preflight -> 204
+  r_opt = raw_http_exchange(port, "OPTIONS /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+  test.assert(str.starts_with(r_opt, "HTTP/1.1 204 No Content") and str.contains(r_opt, "Access-Control-Allow-Origin: *"), "CORS preflight")
+
+  # 5. POST /v1/chat/completions (non-streaming JSON with tools -> tool_calls + reasoning_content)
+  chat_body = "{\"model\":\"qwen2.5-coder:7b\",\"messages\":[{\"role\":\"user\",\"content\":\"Read Makefile\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"description\":\"Read file\",\"parameters\":{\"type\":\"object\"}}}]}"
+  r_chat = raw_http_exchange(port, post_json_req("/v1/chat/completions", chat_body, auth))
+  test.assert(str.starts_with(r_chat, "HTTP/1.1 200 OK"), "chat completions 200")
+  c_json = match json.parse(http_body_of(r_chat))
+  when .ok(v)
+    v
+  when .err(e)
+    test.fail("chat json: #{e}")
+    json.j_null()
+  end
+  test.assert((json.obj_get_str(c_json, "object") ?? "") == "chat.completion", "chat object type")
+  c_str = http_body_of(r_chat)
+  test.assert(str.contains(c_str, "\"finish_reason\":\"tool_calls\""), "chat finish_reason tool_calls")
+  test.assert(str.contains(c_str, "\"reasoning_content\":\"Need to inspect file.\""), "chat reasoning_content populated")
+  test.assert(str.contains(c_str, "\"name\":\"read_file\""), "chat tool_calls name")
+  test.assert(str.contains(c_str, "\"cached_tokens\":30"), "chat usage cached_tokens")
+
+  # 6. POST /v1/chat/completions (streaming SSE with tools + include_usage)
+  chat_sse_body = "{\"model\":\"qwen2.5-coder:7b\",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"messages\":[{\"role\":\"user\",\"content\":\"Read Makefile\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"description\":\"Read file\",\"parameters\":{\"type\":\"object\"}}}]}"
+  r_chat_sse = raw_http_exchange(port, post_json_req("/v1/chat/completions", chat_sse_body, auth))
+  test.assert(str.starts_with(r_chat_sse, "HTTP/1.1 200 OK") and str.contains(r_chat_sse, "text/event-stream"), "chat SSE headers")
+  sse_content = ""
+  sse_reasoning = ""
+  for ln in str.split(http_body_of(r_chat_sse), '\n')
+    if str.starts_with(ln, "data: {")
+      match json.parse(ln.slice(6, ln.len).to_string)
+      when .ok(ev)
+        ch_v = json.obj_get(ev, "choices")
+        if ch_v != nil
+          chs = json.as_arr(ch_v)
+          if chs != nil and chs.len > 0
+            dv = json.obj_get(chs[0], "delta")
+            if dv != nil
+              cs = json.obj_get_str(dv, "content")
+              if cs != nil
+                sse_content = sse_content + cs
+              end
+              rs = json.obj_get_str(dv, "reasoning_content")
+              if rs != nil
+                sse_reasoning = sse_reasoning + rs
+              end
+            end
+          end
+        end
+      when .err(_)
+      end
+    end
+  end
+  test.assert(sse_reasoning == "Need to inspect file.", "chat SSE reassembled reasoning_content (got '#{sse_reasoning}')")
+  test.assert(str.trim(sse_content) == "Let me check it.", "chat SSE reassembled prose content (got '#{sse_content}')")
+  test.assert(!str.contains(r_chat_sse, "<tool_call>"), "chat SSE did not leak raw <tool_call> tag")
+  test.assert(str.contains(r_chat_sse, "\"tool_calls\":[{\"index\":0"), "chat SSE emitted delta.tool_calls")
+  test.assert(str.contains(r_chat_sse, "\"finish_reason\":\"tool_calls\""), "chat SSE finish_reason tool_calls")
+  test.assert(str.contains(r_chat_sse, "data: [DONE]"), "chat SSE ended with [DONE]")
+
+  # 7. POST /v1/responses (non-streaming JSON — Codex CLI format with function_call + function_call_output)
+  resp_body = "{\"model\":\"qwen2.5-coder:7b\",\"instructions\":\"Be helpful.\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Inspect repo\"}]},{\"type\":\"function_call\",\"call_id\":\"c0\",\"name\":\"list_dir\",\"arguments\":\"{}\"},{\"type\":\"function_call_output\",\"call_id\":\"c0\",\"output\":\"Makefile\"}],\"tools\":[{\"type\":\"function\",\"name\":\"read_file\",\"description\":\"Read file\",\"parameters\":{\"type\":\"object\"}}]}"
+  r_resp = raw_http_exchange(port, post_json_req("/v1/responses", resp_body, auth))
+  test.assert(str.starts_with(r_resp, "HTTP/1.1 200 OK"), "responses JSON 200")
+  rb = http_body_of(r_resp)
+  test.assert(str.contains(rb, "\"object\":\"response\"") and str.contains(rb, "\"status\":\"completed\""), "responses envelope")
+  test.assert(str.contains(rb, "\"type\":\"function_call\"") and str.contains(rb, "\"name\":\"read_file\""), "responses function_call item")
+  test.assert(str.contains(rb, "\"input_tokens\":42") and str.contains(rb, "\"output_tokens\":18"), "responses usage")
+
+  # 8. POST /v1/responses (streaming SSE — full Codex CLI event stream)
+  resp_sse_body = "{\"model\":\"qwen2.5-coder:7b\",\"stream\":true,\"instructions\":\"Be helpful.\",\"input\":\"Inspect Makefile\",\"tools\":[{\"type\":\"function\",\"name\":\"read_file\",\"description\":\"Read file\",\"parameters\":{\"type\":\"object\"}}]}"
+  r_resp_sse = raw_http_exchange(port, post_json_req("/v1/responses", resp_sse_body, auth))
+  test.assert(str.starts_with(r_resp_sse, "HTTP/1.1 200 OK") and str.contains(r_resp_sse, "text/event-stream"), "responses SSE headers")
+  test.assert(str.contains(r_resp_sse, "event: response.created"), "SSE response.created")
+  test.assert(str.contains(r_resp_sse, "event: response.in_progress"), "SSE response.in_progress")
+  test.assert(str.contains(r_resp_sse, "event: response.output_item.added"), "SSE output_item.added")
+  test.assert(str.contains(r_resp_sse, "event: response.content_part.added"), "SSE content_part.added")
+  test.assert(str.contains(r_resp_sse, "event: response.output_text.delta"), "SSE output_text.delta")
+  test.assert(str.contains(r_resp_sse, "event: response.output_text.done"), "SSE output_text.done")
+  test.assert(str.contains(r_resp_sse, "event: response.content_part.done"), "SSE content_part.done")
+  test.assert(str.contains(r_resp_sse, "event: response.function_call_arguments.delta"), "SSE function_call_arguments.delta")
+  test.assert(str.contains(r_resp_sse, "event: response.function_call_arguments.done"), "SSE function_call_arguments.done")
+  test.assert(str.contains(r_resp_sse, "event: response.output_item.done"), "SSE output_item.done")
+  test.assert(str.contains(r_resp_sse, "event: response.completed"), "SSE response.completed")
+  test.assert(!str.contains(r_resp_sse, "<tool_call>"), "responses SSE did not leak raw <tool_call>")
+
+  _ = t.join()
+end
+
+def push_bf16_srv(entries: Array[String], chunks: Array[Slice[U8]], off_acc: Ptr[Usize], rng: Ptr[U64], nm: String, rows: Usize, cols: Usize, is_norm: Bool) -> Void
+  n_elems = rows * cols
+  n_bytes = n_elems * 2
+  raw = Heap.alloc_slice[U8](n_bytes)
+  tmp = Heap.alloc_slice[F32](n_elems)
+  if is_norm
+    hlm.fill_scaled_norm_weights(tmp, rng, 1.0.to_f32)
+  else
+    hlm.fill_scaled_proj_f32(tmp, rows, cols, rng, 0.5)
+  end
+  hlp.f32_buffer_to_bf16(tmp.ptr, n_elems, raw.ptr)
+  Heap.free_slice(tmp)
+  s_off = off_acc.*
+  e_off = s_off + n_bytes
+  off_acc.* = e_off
+  chunks.push(raw)
+  sh = "[#{rows},#{cols}]"
+  if is_norm
+    sh = "[#{cols}]"
+  end
+  entries.push("\"#{nm}\":{\"dtype\":\"BF16\",\"shape\":#{sh},\"data_offsets\":[#{s_off},#{e_off}]}")
+end
+
+def write_tiny_model_for_server(dir_path: String) -> Void
+  _ = fs.remove_all(dir_path)
+  test.assert(fs.mkdir_all(dir_path), "mkdir server synthetic model")
+  cfg_json = "{\"model_type\":\"qwen3\",\"hidden_size\":256,\"intermediate_size\":512,\"num_hidden_layers\":2,\"num_attention_heads\":4,\"num_key_value_heads\":2,\"head_dim\":64,\"max_position_embeddings\":512,\"vocab_size\":256,\"rope_theta\":1000000,\"rms_norm_eps\":0.000001,\"tie_word_embeddings\":true,\"eos_token_id\":[254,255]}"
+  test.assert(fs.write_file(path.join(dir_path, "config.json"), cfg_json), "write cfg")
+
+  vpairs = Array[String].new()
+  for tid in 0..254
+    if tid < 26
+      b: U8 = 'a' + tid.to_u8
+      vpairs.push("\"#{[b].as_slice.to_string}\":#{tid}")
+    elsif tid < 52
+      b: U8 = 'A' + (tid - 26).to_u8
+      vpairs.push("\"#{[b].as_slice.to_string}\":#{tid}")
+    else
+      vpairs.push("\"tok_#{tid}\":#{tid}")
+    end
+  end
+  vpairs[60] = "\"\\u0120\":60"
+  tok_json = "{\"model\":{\"type\":\"BPE\",\"vocab\":{#{str.join(vpairs, ",")}},\"merges\":[]},\"added_tokens\":[{\"id\":254,\"content\":\"<|im_start|>\",\"special\":true},{\"id\":255,\"content\":\"<|im_end|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\"}}"
+  test.assert(fs.write_file(path.join(dir_path, "tokenizer.json"), tok_json), "write tok")
+
+  entries = Array[String].new()
+  chunks = Array[Slice[U8]].new()
+  off_acc: Usize = 0
+  rng: U64 = 0x13579BDF2468ACE0.to_u64
+
+  push_bf16_srv(entries, chunks, &off_acc, &rng, "model.embed_tokens.weight", 256, 256, false)
+  for li in 0..2
+    p = "model.layers.#{li}"
+    push_bf16_srv(entries, chunks, &off_acc, &rng, "#{p}.input_layernorm.weight", 1, 256, true)
+    push_bf16_srv(entries, chunks, &off_acc, &rng, "#{p}.post_attention_layernorm.weight", 1, 256, true)
+    push_bf16_srv(entries, chunks, &off_acc, &rng, "#{p}.self_attn.q_proj.weight", 256, 256, false)
+    push_bf16_srv(entries, chunks, &off_acc, &rng, "#{p}.self_attn.k_proj.weight", 128, 256, false)
+    push_bf16_srv(entries, chunks, &off_acc, &rng, "#{p}.self_attn.v_proj.weight", 128, 256, false)
+    push_bf16_srv(entries, chunks, &off_acc, &rng, "#{p}.self_attn.o_proj.weight", 256, 256, false)
+    push_bf16_srv(entries, chunks, &off_acc, &rng, "#{p}.mlp.gate_proj.weight", 512, 256, false)
+    push_bf16_srv(entries, chunks, &off_acc, &rng, "#{p}.mlp.up_proj.weight", 512, 256, false)
+    push_bf16_srv(entries, chunks, &off_acc, &rng, "#{p}.mlp.down_proj.weight", 256, 512, false)
+  end
+  push_bf16_srv(entries, chunks, &off_acc, &rng, "model.norm.weight", 1, 256, true)
+
+  hdr_json = "{#{str.join(entries, ",")}}"
+  match fs.open_create(path.join(dir_path, "model.safetensors"))
+  when .err(e)
+    test.fail("create safetensors: #{e}")
+  when .ok(sf)
+    lb = Heap.alloc_slice[U8](8)
+    hlp.write_u64_le(lb.ptr, 0, hdr_json.len.to_u64)
+    _ = sf.write_all(lb)
+    _ = sf.write_str(hdr_json)
+    Heap.free_slice(lb)
+    for ch in chunks
+      _ = sf.write_all(ch)
+    end
+    _ = sf.close()
+  end
+  for ch in chunks
+    Heap.free_slice(ch)
+  end
+end
+
+def test_live_server_real_model_kv_reuse() -> Void
+  dir_path = path.join(fs.temp_dir(), "hlinfer_srv_real_kv_test")
+  write_tiny_model_for_server(dir_path)
+  defer cleanup_dir_sa(dir_path)
+
+  m = match inf.load_model(dir_path, inf.quant_q4k_rep, 1, 256, false, false)
+  when .err(e)
+    test.fail("load server model: #{e}")
+    return
+  when .ok(v)
+    v
+  end
+  defer m.free_mem()
+  sess = hlt.new_transformer_session(m.weights, 1)
+  defer sess.free_mem()
+  backend = inf.make_gen_backend(m, sess, 1, "synthetic/qwen3", "qwen3:tiny")
+
+  listener = match net.tcp_listen("127.0.0.1", 0)
+  when .ok(l)
+    l
+  when .err(e)
+    test.fail("listen real model: #{e}")
+    return
+  end
+  defer listener.close()
+  port = listener.local_port()
+
+  scfg = srv.ServerConfig.new("127.0.0.1", port, "", 0.0, 0.9, 40, 4, true, 2, true)
+  t = thread.spawn(fn() -> Void do
+    _ = srv.serve_on_listener(listener, backend, scfg)
+  end)
+
+  req1 = "{\"model\":\"qwen3:tiny\",\"instructions\":\"abc def\",\"input\":\"hello\",\"max_output_tokens\":3,\"temperature\":0}"
+  resp1 = raw_http_exchange(port, post_json_req("/v1/responses", req1))
+  test.assert(str.starts_with(resp1, "HTTP/1.1 200 OK"), "real model req1 200")
+  j1 = match json.parse(http_body_of(resp1))
+  when .ok(v)
+    v
+  when .err(e)
+    test.fail("parse real resp1: #{e}")
+    json.j_null()
+  end
+  u1 = json.obj_get(j1, "usage") ?? json.j_null()
+  d1 = json.obj_get(u1, "input_tokens_details") ?? json.j_null()
+  test.assert((json.obj_get_i64(d1, "cached_tokens") ?? -1) == 0, "first request has 0 cached tokens")
+
+  # Second request extends same system instructions + first user turn -> must hit KV cache!
+  req2 = "{\"model\":\"qwen3:tiny\",\"instructions\":\"abc def\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":\"hello\"},{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"ok\"},{\"type\":\"message\",\"role\":\"user\",\"content\":\"next\"}],\"max_output_tokens\":3,\"temperature\":0}"
+  resp2 = raw_http_exchange(port, post_json_req("/v1/responses", req2))
+  test.assert(str.starts_with(resp2, "HTTP/1.1 200 OK"), "real model req2 200")
+  j2 = match json.parse(http_body_of(resp2))
+  when .ok(v)
+    v
+  when .err(e)
+    test.fail("parse real resp2: #{e}")
+    json.j_null()
+  end
+  u2 = json.obj_get(j2, "usage") ?? json.j_null()
+  d2 = json.obj_get(u2, "input_tokens_details") ?? json.j_null()
+  cached2 = json.obj_get_i64(d2, "cached_tokens") ?? 0
+  test.assert(cached2 > 0, "second HTTP request reused KV cache (cached_tokens=#{cached2})")
+
+  _ = t.join()
+end
+
+class ScriptedStepCounter
+  step: Usize
+
+  def initialize()
+    @step = 0
+  end
+end
+
+def test_e2e_coding_agent_tool_loop() -> Void
+  ws_dir = path.join(fs.temp_dir(), "hlinfer_agent_e2e_test")
+  _ = fs.remove_all(ws_dir)
+  test.assert(fs.mkdir_all(ws_dir), "mkdir agent ws")
+  defer cleanup_dir_sa(ws_dir)
+
+  src_file = path.join(ws_dir, "math.hln")
+  test.assert(fs.write_file(src_file, "def add(a: I32, b: I32) -> I32\n  a - b\nend\n"), "seed buggy math.hln")
+
+  ctr = ScriptedStepCounter.new()
+  backend = ct.GenBackend.new(
+    "scripted-coder",
+    "",
+    "qwen3",
+    "Q4_K",
+    8192,
+    fn(messages: Array[ct.ChatMessage], _tdefs: Array[ct.ToolDef], _params: ct.GenParams, on_piece: Fn(String) -> Bool) -> Result[ct.GenOutcome, String] do
+      ctr.step += 1
+      reply = ""
+      if ctr.step == 1
+        reply = "<think>Read math.hln first.</think>\n<tool_call>\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"math.hln\"}}\n</tool_call>"
+      elsif ctr.step == 2
+        # Verify tool output from step 1 was fed back into messages!
+        last = messages[messages.len - 1]
+        if last.role == "tool" and str.contains(last.content, "a - b")
+          reply = "<tool_call>\n{\"name\":\"edit_file\",\"arguments\":{\"path\":\"math.hln\",\"old_text\":\"  a - b\",\"new_text\":\"  a + b\"}}\n</tool_call>"
+        else
+          reply = "unexpected tool output"
+        end
+      elsif ctr.step == 3
+        reply = "<tool_call>\n{\"name\":\"run_command\",\"arguments\":{\"command\":\"cat math.hln\"}}\n</tool_call>"
+      else
+        last = messages[messages.len - 1]
+        if last.role == "tool" and str.contains(last.content, "a + b")
+          reply = "Fixed add() in math.hln."
+        else
+          reply = "verification failed"
+        end
+      end
+      _ = on_piece(reply)
+      Result[ct.GenOutcome, String].ok(
+        ct.GenOutcome.new(reply, 100 + ctr.step * 20, ctr.step * 15, 20, 12, 1.0, 5.0, 200.0, "stop", 120, 8192)
+      )
+    end,
+    fn() -> Void do end
+  )
+
+  ws = tools.ToolWorkspace.new(ws_dir, tools.approval_auto())
+  msgs = Array[ct.ChatMessage].new()
+  acfg = ag.AgentConfig.new(ws_dir, tools.approval_auto(), 10, 512, 0.0, 0.9, 40, 1, false, true, "", true)
+
+  res = match ag.run_agent_turn(backend, ws, msgs, "Fix the bug in math.hln", acfg, fn(_n: String, _p: String) -> String do "y" end, fn(_s: String) -> Void do end)
+  when .err(e)
+    test.fail("run_agent_turn failed: #{e}")
+    return
+  when .ok(r)
+    r
+  end
+
+  test.assert(!res.hit_step_limit, "agent finished cleanly before step limit")
+  test.assert(res.steps_used == 4, "agent used 4 steps (got #{res.steps_used})")
+  test.assert(res.tool_calls_executed == 3, "agent executed 3 tools (got #{res.tool_calls_executed})")
+  test.assert(res.final_text == "Fixed add() in math.hln.", "final answer exact (got '#{res.final_text}')")
+
+  updated = fs.read_file(src_file) ?? ""
+  test.assert(str.contains(updated, "  a + b") and !str.contains(updated, "a - b"), "math.hln actually fixed on disk")
+
+  # Verify /compact trims old verbose tool outputs while preserving recent turns and system prompt.
+  msgs.push(ct.ChatMessage.new("tool", str.repeat("x", 500), "read_file", "c99"))
+  for _k in 0..6
+    msgs.push(ct.ChatMessage.new("user", "follow up"))
+  end
+  compacted = ag.compact_agent_messages(msgs, 4)
+  test.assert(compacted > 0, "compact_agent_messages trimmed old tool output")
+end

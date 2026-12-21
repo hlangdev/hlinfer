@@ -1,0 +1,865 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+# Chat templates, Hermes/Qwen tool-call protocol, <think> extraction,
+# streaming stop-sequence filtering, and OpenAI Chat/Responses JSON adapters.
+
+import "std/json" as json
+import "std/result" as result
+import "std/str" as str
+import "hltensor/tokenizer" as hltok
+
+class ToolDef
+  name: String
+  description: String
+  parameters_json: String
+
+  def initialize(@name: String, @description: String, @parameters_json: String)
+  end
+end
+
+class ToolCall
+  id: String
+  name: String
+  arguments: String
+
+  def initialize(@id: String, @name: String, @arguments: String)
+  end
+end
+
+class ChatMessage
+  role: String
+  content: String
+  name: String
+  tool_call_id: String
+  tool_calls: Array[ToolCall]
+
+  def initialize(
+      @role: String,
+      @content: String,
+      @name: String = "",
+      @tool_call_id: String = "",
+      @tool_calls: Array[ToolCall] = Array[ToolCall].new()
+    )
+  end
+end
+
+class ThinkSplit
+  reasoning: String
+  content: String
+
+  def initialize(@reasoning: String, @content: String)
+  end
+end
+
+class ParsedAssistant
+  reasoning: String
+  content: String
+  tool_calls: Array[ToolCall]
+
+  def initialize(@reasoning: String, @content: String, @tool_calls: Array[ToolCall])
+  end
+end
+
+def index_of_from(s: String, needle: String, start: Usize) -> Usize?
+  if needle.len == 0
+    if start <= s.len
+      return start
+    end
+    return nil
+  end
+  if start >= s.len or needle.len > s.len - start
+    return nil
+  end
+  limit = s.len - needle.len
+  i = start
+  while i <= limit
+    j: Usize = 0
+    matched = true
+    while j < needle.len
+      if s[i + j] != needle[j]
+        matched = false
+        break
+      end
+      j += 1
+    end
+    if matched
+      return i
+    end
+    i += 1
+  end
+  nil
+end
+
+# Split <think>...</think> reasoning blocks from visible assistant content.
+def split_think_tags(raw: String) -> ThinkSplit
+  open_tag = "<think>"
+  close_tag = "</think>"
+  reason_parts = Array[String].new()
+  visible_parts = Array[String].new()
+  pos: Usize = 0
+  while pos < raw.len
+    op = index_of_from(raw, open_tag, pos)
+    if op == nil
+      visible_parts.push(raw.slice(pos, raw.len).to_string)
+      break
+    end
+    if op > pos
+      visible_parts.push(raw.slice(pos, op).to_string)
+    end
+    body_start = op + open_tag.len
+    cl = index_of_from(raw, close_tag, body_start)
+    if cl == nil
+      reason_parts.push(raw.slice(body_start, raw.len).to_string)
+      break
+    end
+    reason_parts.push(raw.slice(body_start, cl).to_string)
+    pos = cl + close_tag.len
+  end
+  reasoning = str.trim(str.join(reason_parts, "\n"))
+  content = str.join(visible_parts, "")
+  if reason_parts.len > 0
+    content = str.trim(content)
+  end
+  ThinkSplit.new(reasoning, content)
+end
+
+class ThinkDelta
+  reasoning: String
+  content: String
+
+  def initialize(@reasoning: String, @content: String)
+  end
+end
+
+# Incremental <think>...</think> stream router for SSE responses.
+class ThinkStreamParser
+  in_think: Bool
+  buf: String
+  saw_visible: Bool
+
+  def initialize()
+    @in_think = false
+    @buf = ""
+    @saw_visible = false
+  end
+
+  def push(piece: String) -> ThinkDelta
+    @buf = @buf + piece
+    r_out = ""
+    c_out = ""
+    while @buf.len > 0
+      if !@in_think
+        op = index_of_from(@buf, "<think>", 0)
+        if op != nil
+          if op > 0
+            seg = @buf.slice(0, op).to_string
+            if !@saw_visible
+              seg = trim_leading_ws(seg)
+            end
+            if seg.len > 0
+              @saw_visible = true
+              c_out = c_out + seg
+            end
+          end
+          @buf = @buf.slice(op + 7, @buf.len).to_string
+          @in_think = true
+          next
+        end
+        hold = partial_suffix_len(@buf, "<think>")
+        emit_len = @buf.len - hold
+        if emit_len > 0
+          seg = @buf.slice(0, emit_len).to_string
+          if !@saw_visible
+            seg = trim_leading_ws(seg)
+          end
+          if seg.len > 0
+            @saw_visible = true
+            c_out = c_out + seg
+          end
+          @buf = @buf.slice(emit_len, @buf.len).to_string
+        end
+        break
+      else
+        cl = index_of_from(@buf, "</think>", 0)
+        if cl != nil
+          if cl > 0
+            r_out = r_out + @buf.slice(0, cl).to_string
+          end
+          @buf = @buf.slice(cl + 8, @buf.len).to_string
+          @in_think = false
+          next
+        end
+        hold = partial_suffix_len(@buf, "</think>")
+        emit_len = @buf.len - hold
+        if emit_len > 0
+          r_out = r_out + @buf.slice(0, emit_len).to_string
+          @buf = @buf.slice(emit_len, @buf.len).to_string
+        end
+        break
+      end
+    end
+    ThinkDelta.new(r_out, c_out)
+  end
+
+  def flush() -> ThinkDelta
+    rem = @buf
+    @buf = ""
+    if rem.len == 0
+      return ThinkDelta.new("", "")
+    end
+    if @in_think
+      return ThinkDelta.new(rem, "")
+    end
+    if !@saw_visible
+      rem = trim_leading_ws(rem)
+    end
+    ThinkDelta.new("", rem)
+  end
+end
+
+def trim_leading_ws(s: String) -> String
+  i: Usize = 0
+  while i < s.len and str.is_space(s[i])
+    i += 1
+  end
+  s.slice(i, s.len).to_string
+end
+
+def partial_suffix_len(buf: String, tag: String) -> Usize
+  if buf.len == 0 or tag.len <= 1
+    return 0
+  end
+  max_k = tag.len - 1
+  if max_k > buf.len
+    max_k = buf.len
+  end
+  k = max_k
+  while k > 0
+    off = buf.len - k
+    ok = true
+    i: Usize = 0
+    while i < k
+      if buf[off + i] != tag[i]
+        ok = false
+        break
+      end
+      i += 1
+    end
+    if ok
+      return k
+    end
+    k -= 1
+  end
+  0
+end
+
+# Streaming stop-sequence filter holding only the minimal trailing prefix needed
+# to prevent partial stop sequences from leaking to clients.
+class StopFilter
+  stops: Array[String]
+  buf: String
+  matched: Bool
+  matched_stop: String
+
+  def initialize(raw_stops: Array[String])
+    @stops = Array[String].new()
+    for s in raw_stops
+      if s.len > 0
+        @stops.push(s)
+      end
+    end
+    @buf = ""
+    @matched = false
+    @matched_stop = ""
+  end
+
+  def has_stops() -> Bool
+    @stops.len > 0
+  end
+
+  def push(piece: String) -> String
+    if @matched
+      return ""
+    end
+    if @stops.len == 0
+      return piece
+    end
+    @buf = @buf + piece
+
+    best_idx: I64 = -1
+    best_stop = ""
+    for st in @stops
+      idx = index_of_from(@buf, st, 0)
+      if idx != nil
+        if best_idx < 0 or idx.to_i64 < best_idx
+          best_idx = idx.to_i64
+          best_stop = st
+        end
+      end
+    end
+    if best_idx >= 0
+      @matched = true
+      @matched_stop = best_stop
+      emitted = @buf.slice(0, best_idx.to_usize).to_string
+      @buf = ""
+      return emitted
+    end
+
+    hold: Usize = 0
+    for st in @stops
+      h = partial_suffix_len(@buf, st)
+      if h > hold
+        hold = h
+      end
+    end
+    emit_len = @buf.len - hold
+    if emit_len == 0
+      return ""
+    end
+    emitted = @buf.slice(0, emit_len).to_string
+    @buf = @buf.slice(emit_len, @buf.len).to_string
+    emitted
+  end
+
+  def flush() -> String
+    if @matched
+      @buf = ""
+      return ""
+    end
+    rem = @buf
+    @buf = ""
+    rem
+  end
+end
+
+def parse_single_tool_call_json(raw_json: String, call_id: String) -> ToolCall?
+  trimmed = str.trim(raw_json)
+  if trimmed.len == 0
+    return nil
+  end
+  parsed = match json.parse(trimmed)
+  when .ok(v)
+    v
+  when .err(_)
+    return nil
+  end
+  nm = json.obj_get_str(parsed, "name")
+  if nm == nil or nm.len == 0
+    return nil
+  end
+  args_str = "{}"
+  args_v = json.obj_get(parsed, "arguments")
+  if args_v == nil
+    args_v = json.obj_get(parsed, "parameters")
+  end
+  if args_v != nil
+    as_s = json.as_str(args_v)
+    if as_s != nil
+      args_str = as_s
+    else
+      args_str = json.stringify(args_v)
+    end
+  end
+  ToolCall.new(call_id, nm, args_str)
+end
+
+def extract_tagged_tool_calls(src: String, open_tag: String, close_tag: String, calls: Array[ToolCall], id_prefix: String) -> String
+  kept = Array[String].new()
+  pos: Usize = 0
+  while pos < src.len
+    op = index_of_from(src, open_tag, pos)
+    if op == nil
+      kept.push(src.slice(pos, src.len).to_string)
+      break
+    end
+    body_start = op + open_tag.len
+    cl = index_of_from(src, close_tag, body_start)
+    if cl == nil
+      kept.push(src.slice(pos, src.len).to_string)
+      break
+    end
+    payload = src.slice(body_start, cl).to_string
+    cid = "#{id_prefix}#{calls.len + 1}"
+    tc = parse_single_tool_call_json(payload, cid)
+    if tc != nil
+      if op > pos
+        kept.push(src.slice(pos, op).to_string)
+      end
+      calls.push(tc)
+      pos = cl + close_tag.len
+    else
+      kept.push(src.slice(pos, cl + close_tag.len).to_string)
+      pos = cl + close_tag.len
+    end
+  end
+  str.join(kept, "")
+end
+
+# Extract <think> reasoning and Hermes/Qwen <tool_call>...</tool_call> payloads.
+def parse_tool_calls(raw: String, id_prefix: String = "call_") -> ParsedAssistant
+  sp = split_think_tags(raw)
+  calls = Array[ToolCall].new()
+  rem = extract_tagged_tool_calls(sp.content, "<tool_call>", "</tool_call>", calls, id_prefix)
+  rem = extract_tagged_tool_calls(rem, "<|tool_call|>", "<|/tool_call|>", calls, id_prefix)
+  if calls.len == 0
+    rem = extract_tagged_tool_calls(rem, "```tool_call", "```", calls, id_prefix)
+  end
+  if calls.len > 0
+    rem = str.trim(rem)
+  end
+  ParsedAssistant.new(sp.reasoning, rem, calls)
+end
+
+def tool_def_to_schema_json(t: ToolDef) -> String
+  params_val = match json.parse(t.parameters_json)
+  when .ok(v)
+    v
+  when .err(_)
+    json.j_obj([
+      json.JsonField.new("type", json.j_str("object")),
+      json.JsonField.new("properties", json.j_obj(Array[json.JsonField].new()))
+    ])
+  end
+  fn_obj = json.j_obj([
+    json.JsonField.new("name", json.j_str(t.name)),
+    json.JsonField.new("description", json.j_str(t.description)),
+    json.JsonField.new("parameters", params_val)
+  ])
+  wrap = json.j_obj([
+    json.JsonField.new("type", json.j_str("function")),
+    json.JsonField.new("function", fn_obj)
+  ])
+  json.stringify(wrap)
+end
+
+def format_tools_system_block(tools: Array[ToolDef]) -> String
+  if tools.len == 0
+    return ""
+  end
+  lines = Array[String].new()
+  lines.push("# Tools")
+  lines.push("")
+  lines.push("You may call one or more functions to assist with the user query.")
+  lines.push("")
+  lines.push("You are provided with function signatures within <tools></tools> XML tags:")
+  lines.push("<tools>")
+  for t in tools
+    lines.push(tool_def_to_schema_json(t))
+  end
+  lines.push("</tools>")
+  lines.push("")
+  lines.push("For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:")
+  lines.push("<tool_call>")
+  lines.push("{\"name\": <function-name>, \"arguments\": <args-json-object>}")
+  lines.push("</tool_call>")
+  str.join(lines, "\n")
+end
+
+def format_tool_call_tag(tc: ToolCall) -> String
+  args_v = match json.parse(tc.arguments)
+  when .ok(v)
+    v
+  when .err(_)
+    json.j_str(tc.arguments)
+  end
+  obj = json.j_obj([
+    json.JsonField.new("name", json.j_str(tc.name)),
+    json.JsonField.new("arguments", args_v)
+  ])
+  "<tool_call>\n#{json.stringify(obj)}\n</tool_call>"
+end
+
+def format_assistant_body(msg: ChatMessage) -> String
+  parts = Array[String].new()
+  if msg.content.len > 0
+    parts.push(msg.content)
+  end
+  for tc in msg.tool_calls
+    parts.push(format_tool_call_tag(tc))
+  end
+  str.join(parts, "\n")
+end
+
+def is_chatml_tokenizer(tok: hltok.BpeTokenizer) -> Bool
+  tok.im_start_id >= 0 and tok.im_end_id >= 0
+end
+
+def is_llama3_tokenizer(tok: hltok.BpeTokenizer) -> Bool
+  tok.eot_id >= 0 and tok.lookup_id("<|start_header_id|>") >= 0
+end
+
+# Render multi-turn chat history + optional tool schemas in the model's native chat template.
+def format_chat_messages(
+    arch_name: String,
+    tok: hltok.BpeTokenizer,
+    messages: Array[ChatMessage],
+    tools: Array[ToolDef],
+    no_think: Bool
+  ) -> String
+  sys_parts = Array[String].new()
+  conv = Array[ChatMessage].new()
+  for m in messages
+    r = str.to_lower(str.trim(m.role))
+    if r == "system" or r == "developer"
+      if m.content.len > 0
+        sys_parts.push(m.content)
+      end
+    else
+      conv.push(m)
+    end
+  end
+  if tools.len > 0
+    sys_parts.push(format_tools_system_block(tools))
+  end
+  sys_text = str.join(sys_parts, "\n\n")
+
+  last_user_idx: I64 = -1
+  i: Usize = 0
+  while i < conv.len
+    if str.to_lower(conv[i].role) == "user"
+      last_user_idx = i.to_i64
+    end
+    i += 1
+  end
+  add_no_think = no_think and str.to_lower(arch_name) == "qwen3"
+
+  if is_chatml_tokenizer(tok)
+    out = Array[String].new()
+    if sys_text.len > 0
+      out.push("<|im_start|>system\n#{sys_text}<|im_end|>\n")
+    end
+    ci: Usize = 0
+    while ci < conv.len
+      m = conv[ci]
+      r = str.to_lower(m.role)
+      if r == "user"
+        body = m.content
+        if add_no_think and ci.to_i64 == last_user_idx and !str.contains(body, "/no_think")
+          body = "#{body} /no_think"
+        end
+        out.push("<|im_start|>user\n#{body}<|im_end|>\n")
+      elsif r == "assistant"
+        out.push("<|im_start|>assistant\n#{format_assistant_body(m)}<|im_end|>\n")
+      elsif r == "tool"
+        out.push("<|im_start|>user\n<tool_response>\n#{m.content}\n</tool_response><|im_end|>\n")
+      else
+        out.push("<|im_start|>#{r}\n#{m.content}<|im_end|>\n")
+      end
+      ci += 1
+    end
+    out.push("<|im_start|>assistant\n")
+    return str.join(out, "")
+  end
+
+  if is_llama3_tokenizer(tok)
+    out = Array[String].new()
+    out.push("<|begin_of_text|>")
+    if sys_text.len > 0
+      out.push("<|start_header_id|>system<|end_header_id|>\n\n#{sys_text}<|eot_id|>")
+    end
+    ci: Usize = 0
+    while ci < conv.len
+      m = conv[ci]
+      r = str.to_lower(m.role)
+      if r == "user"
+        out.push("<|start_header_id|>user<|end_header_id|>\n\n#{m.content}<|eot_id|>")
+      elsif r == "assistant"
+        out.push("<|start_header_id|>assistant<|end_header_id|>\n\n#{format_assistant_body(m)}<|eot_id|>")
+      elsif r == "tool"
+        out.push("<|start_header_id|>ipython<|end_header_id|>\n\n#{m.content}<|eot_id|>")
+      else
+        out.push("<|start_header_id|>#{r}<|end_header_id|>\n\n#{m.content}<|eot_id|>")
+      end
+      ci += 1
+    end
+    out.push("<|start_header_id|>assistant<|end_header_id|>\n\n")
+    return str.join(out, "")
+  end
+
+  out = Array[String].new()
+  if sys_text.len > 0
+    out.push("#{sys_text}\n\n")
+  end
+  for m in conv
+    r = str.to_lower(m.role)
+    if r == "assistant"
+      out.push("Assistant: #{format_assistant_body(m)}\n")
+    elsif r == "tool"
+      out.push("ToolResult: #{m.content}\n")
+    else
+      out.push("User: #{m.content}\n")
+    end
+  end
+  out.push("Assistant: ")
+  str.join(out, "")
+end
+
+# Extract text content from either a string or an array of content parts.
+def extract_content_text(v: json.JsonValue?) -> String
+  if v == nil
+    return ""
+  end
+  s = json.as_str(v)
+  if s != nil
+    return s
+  end
+  arr = json.as_arr(v)
+  if arr == nil
+    return ""
+  end
+  parts = Array[String].new()
+  for item in arr
+    txt = json.obj_get_str(item, "text")
+    if txt != nil
+      parts.push(txt)
+    else
+      inp = json.obj_get_str(item, "input_text")
+      if inp != nil
+        parts.push(inp)
+      else
+        outp = json.obj_get_str(item, "output_text")
+        if outp != nil
+          parts.push(outp)
+        end
+      end
+    end
+  end
+  str.join(parts, "\n")
+end
+
+# Parse OpenAI Chat Completions `messages` JSON array.
+def parse_openai_chat_messages(arr: Array[json.JsonValue]) -> Array[ChatMessage]
+  out = Array[ChatMessage].new()
+  for item in arr
+    role = json.obj_get_str(item, "role") ?? "user"
+    content = extract_content_text(json.obj_get(item, "content"))
+    name = json.obj_get_str(item, "name") ?? ""
+    tcid = json.obj_get_str(item, "tool_call_id") ?? ""
+    tcs = Array[ToolCall].new()
+    tc_arr_v = json.obj_get(item, "tool_calls")
+    if tc_arr_v != nil
+      tc_arr = json.as_arr(tc_arr_v)
+      if tc_arr != nil
+        for tcv in tc_arr
+          cid = json.obj_get_str(tcv, "id") ?? "call_#{tcs.len + 1}"
+          fn_v = json.obj_get(tcv, "function")
+          if fn_v != nil
+            fn_name = json.obj_get_str(fn_v, "name") ?? ""
+            fn_args = json.obj_get_str(fn_v, "arguments") ?? "{}"
+            if fn_name.len > 0
+              tcs.push(ToolCall.new(cid, fn_name, fn_args))
+            end
+          end
+        end
+      end
+    end
+    out.push(ChatMessage.new(role, content, name, tcid, tcs))
+  end
+  out
+end
+
+# Parse OpenAI Chat Completions or Responses API `tools` JSON array.
+def parse_tools_json(arr: Array[json.JsonValue]) -> Array[ToolDef]
+  out = Array[ToolDef].new()
+  for item in arr
+    t_type = json.obj_get_str(item, "type") ?? "function"
+    if t_type != "function"
+      next
+    end
+    fn_v = json.obj_get(item, "function")
+    src = item
+    if fn_v != nil
+      src = fn_v
+    end
+    nm = json.obj_get_str(src, "name") ?? ""
+    if nm.len == 0
+      next
+    end
+    desc = json.obj_get_str(src, "description") ?? ""
+    params_v = json.obj_get(src, "parameters")
+    params_json = "{\"type\":\"object\",\"properties\":{}}"
+    if params_v != nil
+      params_json = json.stringify(params_v)
+    end
+    out.push(ToolDef.new(nm, desc, params_json))
+  end
+  out
+end
+
+# Convert OpenAI Responses API (`instructions` + `input`) into ChatMessage list.
+def responses_input_to_messages(instructions: String, input_v: json.JsonValue?) -> Array[ChatMessage]
+  out = Array[ChatMessage].new()
+  if instructions.len > 0
+    out.push(ChatMessage.new("system", instructions))
+  end
+  if input_v == nil
+    return out
+  end
+  s = json.as_str(input_v)
+  if s != nil
+    out.push(ChatMessage.new("user", s))
+    return out
+  end
+  arr = json.as_arr(input_v)
+  if arr == nil
+    return out
+  end
+  for item in arr
+    itype = json.obj_get_str(item, "type") ?? ""
+    if itype == "function_call"
+      cid = json.obj_get_str(item, "call_id") ?? json.obj_get_str(item, "id") ?? "call_1"
+      nm = json.obj_get_str(item, "name") ?? ""
+      args_s = json.obj_get_str(item, "arguments") ?? "{}"
+      if nm.len > 0
+        tc = ToolCall.new(cid, nm, args_s)
+        if out.len > 0 and out[out.len - 1].role == "assistant"
+          out[out.len - 1].tool_calls.push(tc)
+        else
+          out.push(ChatMessage.new("assistant", "", "", "", [tc]))
+        end
+      end
+    elsif itype == "function_call_output"
+      cid = json.obj_get_str(item, "call_id") ?? ""
+      out_v = json.obj_get(item, "output")
+      out_s = ""
+      if out_v != nil
+        os = json.as_str(out_v)
+        if os != nil
+          out_s = os
+        else
+          out_s = json.stringify(out_v)
+        end
+      end
+      out.push(ChatMessage.new("tool", out_s, "", cid))
+    elsif itype == "reasoning"
+      # Skip client-echoed reasoning summaries so they do not bloat prompt tokens.
+      next
+    else
+      role = json.obj_get_str(item, "role") ?? "user"
+      content = extract_content_text(json.obj_get(item, "content"))
+      out.push(ChatMessage.new(role, content))
+    end
+  end
+  out
+end
+
+# Parse optional `stop` field (either a single string or array of strings).
+def parse_stop_sequences(v: json.JsonValue?) -> Array[String]
+  out = Array[String].new()
+  if v == nil
+    return out
+  end
+  s = json.as_str(v)
+  if s != nil
+    if s.len > 0
+      out.push(s)
+    end
+    return out
+  end
+  arr = json.as_arr(v)
+  if arr != nil
+    for item in arr
+      sv = json.as_str(item)
+      if sv != nil and sv.len > 0
+        out.push(sv)
+      end
+    end
+  end
+  out
+end
+
+class GenParams
+  temperature: F64
+  top_p: F64
+  top_k: Usize
+  max_tokens: Usize
+  seed: U64
+  stops: Array[String]
+  no_think: Bool
+
+  def initialize(
+      @temperature: F64 = 0.6,
+      @top_p: F64 = 0.9,
+      @top_k: Usize = 40,
+      @max_tokens: Usize = 1024,
+      @seed: U64 = 0,
+      @stops: Array[String] = Array[String].new(),
+      @no_think: Bool = false
+    )
+  end
+end
+
+class GenOutcome
+  text: String
+  prompt_tokens: Usize
+  cached_tokens: Usize
+  prefill_tokens: Usize
+  generated_tokens: Usize
+  prefill_ms: F64
+  decode_ms: F64
+  tok_per_sec: F64
+  stop_reason: String
+  ctx_pos: Usize
+  ctx_max: Usize
+
+  def initialize(
+      @text: String,
+      @prompt_tokens: Usize,
+      @cached_tokens: Usize,
+      @prefill_tokens: Usize,
+      @generated_tokens: Usize,
+      @prefill_ms: F64,
+      @decode_ms: F64,
+      @tok_per_sec: F64,
+      @stop_reason: String,
+      @ctx_pos: Usize,
+      @ctx_max: Usize
+    )
+  end
+end
+
+class GenBackend
+  model_id: String
+  alias_id: String
+  arch_name: String
+  quant_name: String
+  max_ctx: Usize
+  last_cached_tokens: Usize
+  gen_fn: Fn(Array[ChatMessage], Array[ToolDef], GenParams, Fn(String) -> Bool) -> Result[GenOutcome, String]
+  reset_fn: Fn() -> Void
+
+  def initialize(
+      @model_id: String,
+      @alias_id: String,
+      @arch_name: String,
+      @quant_name: String,
+      @max_ctx: Usize,
+      @gen_fn: Fn(Array[ChatMessage], Array[ToolDef], GenParams, Fn(String) -> Bool) -> Result[GenOutcome, String],
+      @reset_fn: Fn() -> Void
+    )
+    @last_cached_tokens = 0
+  end
+
+  def generate(
+      messages: Array[ChatMessage],
+      tools: Array[ToolDef],
+      params: GenParams,
+      on_piece: Fn(String) -> Bool
+    ) -> Result[GenOutcome, String]
+    cb = @gen_fn
+    res = cb(messages, tools, params, on_piece)
+    match res
+    when .ok(o)
+      @last_cached_tokens = o.cached_tokens
+    when .err(_)
+    end
+    res
+  end
+
+  def reset() -> Void
+    cb = @reset_fn
+    cb()
+    @last_cached_tokens = 0
+  end
+end
+

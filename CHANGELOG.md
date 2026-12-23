@@ -1,8 +1,9 @@
 # Changelog
 
-## [Unreleased]
+## 0.2.0
 
 ### Added
+- Pre-pull `config.json` safety and compatibility preflight (`preflight_config_json`, safetensors-only shard validation, and multimodal vision-only shard skipping in `filter_index_shards_for_arch`) in `src/hlinfer.hln`, live Hugging Face Hub listing (`hlinfer list --remote [query]` and `hlinfer search [query]`), expanded curated alias catalog (including `muse-glimmer:30b`, `nemotron-cascade:30b`, `qwen2.5:{7b,14b,32b}`, `qwen2.5-coder:32b`, `deepseek-r1:32b`), `HLMAP002` cache support for Muse-Glimmer text-only inference (`use_embed_norm`, `rmsnorm_unit_offset`, `use_weightless_qk_norm`, sliding-window RoPE + global NoPE, gated attention, and logit softcapping), `nemotron_h` CLI routing (`chat` and `run`), and tests in `tests/preflight_test.hln`.
 - KV-cache prefix reuse (`common_prefix_len`, `rewind_session_for_prefix`, `generate_stream_ex`) across consecutive turns and API requests, reporting `cached_tokens` vs newly prefilled tokens with bit-identical output to a full prefill.
 - Streaming stop-sequence filtering (`StopFilter`), `<think>...</think>` reasoning extraction (`split_think_tags`, `ThinkStreamParser`), Hermes/Qwen `<tool_call>` parsing and multi-turn chat template formatting (`src/chat_template.hln`), and `config.json` `rope_scaling` support for extended context windows.
 - OpenAI and Codex CLI compatible HTTP/1.1 API server (`hlinfer serve`, `src/server.hln`) implementing `GET /health`, `GET /v1/models`, `POST /v1/chat/completions` (JSON + SSE + `tool_calls` + `reasoning_content` + usage), and `POST /v1/responses` (JSON + SSE + `function_call` + `function_call_output`), with optional bearer auth (`--api-key`) and CORS headers.

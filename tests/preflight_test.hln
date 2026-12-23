@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+
+import "std/fs" as fs
+import "std/path" as path
+import "std/test" as test
+import "../src/hlinfer" as infer
+
+def test_preflight_supported_and_rejected() -> Void
+  # Dense supported
+  p_qwen = infer.preflight_config_json("{\"model_type\":\"qwen3\",\"hidden_size\":2048,\"intermediate_size\":6144,\"num_hidden_layers\":28,\"num_attention_heads\":16,\"vocab_size\":151936}")
+  test.assert(p_qwen.ok, "qwen3 dense allowed")
+  test.assert(p_qwen.family == "dense", "qwen3 family dense")
+
+  # Muse-Glimmer supported text-only
+  p_mg = infer.preflight_config_json("{\"model_type\":\"muse_glimmer\",\"text_config\":{\"hidden_size\":6656,\"num_hidden_layers\":52,\"vocab_size\":128000}}")
+  test.assert(p_mg.ok, "muse_glimmer allowed")
+  test.assert(p_mg.is_multimodal, "muse_glimmer marked multimodal")
+
+  # Nemotron-H supported
+  p_nh = infer.preflight_config_json("{\"model_type\":\"nemotron_h\",\"hidden_size\":2688,\"num_hidden_layers\":52,\"vocab_size\":131072}")
+  test.assert(p_nh.ok, "nemotron_h allowed")
+  test.assert(p_nh.family == "nemotron_h", "nemotron_h family")
+
+  # Pre-quantized rejected
+  p_q = infer.preflight_config_json("{\"model_type\":\"qwen2\",\"hidden_size\":2048,\"intermediate_size\":6144,\"num_hidden_layers\":28,\"num_attention_heads\":16,\"vocab_size\":151936,\"quantization_config\":{\"quant_method\":\"awq\"}}")
+  test.assert(!p_q.ok, "awq rejected")
+  test.assert(p_q.family == "quantized", "awq family quantized")
+
+  # Unsupported MoE rejected
+  p_moe = infer.preflight_config_json("{\"model_type\":\"qwen3_moe\",\"num_local_experts\":128,\"hidden_size\":2048,\"intermediate_size\":6144,\"num_hidden_layers\":28,\"num_attention_heads\":16,\"vocab_size\":151936}")
+  test.assert(!p_moe.ok, "qwen3_moe rejected")
+
+  # Unknown arch rejected
+  p_bad = infer.preflight_config_json("{\"model_type\":\"mamba2_only\",\"hidden_size\":1024}")
+  test.assert(!p_bad.ok, "unknown arch rejected")
+
+  # Pickle safety helper
+  test.assert(infer.is_safetensors_filename("model-00001-of-00002.safetensors"), "safetensors allowed")
+  test.assert(!infer.is_safetensors_filename("pytorch_model.bin"), "pickle bin rejected")
+  test.assert(!infer.is_safetensors_filename("weights.pkl"), "pkl rejected")
+end
+
+def test_aliases_and_vision_shard_filtering() -> Void
+  test.assert(infer.resolve_hf_repo("muse-glimmer:30b") == "meta-models/Muse-Glimmer-1.5-30B", "muse-glimmer alias")
+  test.assert(infer.resolve_hf_repo("nemotron-cascade:30b") == "nvidia/Nemotron-Labs-Cascade-3-30B-A3B", "nemotron-cascade alias")
+
+  tmp_dir = "/tmp/hlinfer_preflight_shard_test"
+  _ = fs.remove_all(tmp_dir)
+  test.assert(fs.mkdir_all(tmp_dir), "mkdir tmp")
+  defer fs.remove_all(tmp_dir)
+  idx_p = path.join(tmp_dir, "model.safetensors.index.json")
+  idx_json = "{\"weight_map\":{\"model.language_model.embed_tokens.weight\":\"model-00001-of-00002.safetensors\",\"model.vision_tower.encoder.weight\":\"model-00002-of-00002.safetensors\"}}"
+  test.assert(fs.write_file(idx_p, idx_json), "write idx")
+  kept = match infer.filter_index_shards_for_arch(idx_p, tmp_dir, true)
+  when .ok(arr)
+    arr
+  when .err(e)
+    test.fail("filter_index_shards_for_arch failed: #{e}")
+    return
+  end
+  test.assert(kept.len == 1, "vision-only shard skipped")
+  test.assert(path.basename(kept[0]) == "model-00001-of-00002.safetensors", "text shard kept")
+end
+
+def test_url_encode_query() -> Void
+  test.assert(infer.url_encode_query("qwen 3:coder") == "qwen+3%3Acoder", "url encode query")
+end

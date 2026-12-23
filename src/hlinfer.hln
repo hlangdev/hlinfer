@@ -26,6 +26,7 @@ import "hltensor/safetensors" as hls
 import "hltensor/sample" as hlsamp
 import "hltensor/tokenizer" as hltok
 import "hltensor/weights" as hlw
+import "hltensor/nemotron" as hlnh
 import chat_template
 import tools
 import server
@@ -50,29 +51,134 @@ extern "C" def c_munmap(addr: Ptr[U8], len: Usize) -> I32 = "munmap"
 struct ModelAlias
   alias: String
   repo: String
+  arch_tag: String
 end
 
 def builtin_aliases() -> Array[ModelAlias]
   [
-    ModelAlias { alias: "qwen3:0.6b", repo: "Qwen/Qwen3-0.6B" },
-    ModelAlias { alias: "qwen3:1.7b", repo: "Qwen/Qwen3-1.7B" },
-    ModelAlias { alias: "qwen3:4b", repo: "Qwen/Qwen3-4B" },
-    ModelAlias { alias: "qwen3:8b", repo: "Qwen/Qwen3-8B" },
-    ModelAlias { alias: "qwen3:14b", repo: "Qwen/Qwen3-14B" },
-    ModelAlias { alias: "qwen3:32b", repo: "Qwen/Qwen3-32B" },
-    ModelAlias { alias: "qwen2.5-coder:0.5b", repo: "Qwen/Qwen2.5-Coder-0.5B-Instruct" },
-    ModelAlias { alias: "qwen2.5-coder:1.5b", repo: "Qwen/Qwen2.5-Coder-1.5B-Instruct" },
-    ModelAlias { alias: "qwen2.5-coder:3b", repo: "Qwen/Qwen2.5-Coder-3B-Instruct" },
-    ModelAlias { alias: "qwen2.5-coder:7b", repo: "Qwen/Qwen2.5-Coder-7B-Instruct" },
-    ModelAlias { alias: "qwen2.5-coder:14b", repo: "Qwen/Qwen2.5-Coder-14B-Instruct" },
-    ModelAlias { alias: "deepseek-r1:7b", repo: "deepseek-ai/DeepSeek-R1-Distill-Qwen-7B" },
-    ModelAlias { alias: "deepseek-r1:14b", repo: "deepseek-ai/DeepSeek-R1-Distill-Qwen-14B" },
-    ModelAlias { alias: "smollm2:135m", repo: "HuggingFaceTB/SmolLM2-135M-Instruct" },
-    ModelAlias { alias: "smollm2:360m", repo: "HuggingFaceTB/SmolLM2-360M-Instruct" },
-    ModelAlias { alias: "smollm2:1.7b", repo: "HuggingFaceTB/SmolLM2-1.7B-Instruct" },
-    ModelAlias { alias: "llama3.2:1b", repo: "meta-llama/Llama-3.2-1B-Instruct" },
-    ModelAlias { alias: "llama3.2:3b", repo: "meta-llama/Llama-3.2-3B-Instruct" }
+    ModelAlias { alias: "qwen3:0.6b", repo: "Qwen/Qwen3-0.6B", arch_tag: "qwen3" },
+    ModelAlias { alias: "qwen3:1.7b", repo: "Qwen/Qwen3-1.7B", arch_tag: "qwen3" },
+    ModelAlias { alias: "qwen3:4b", repo: "Qwen/Qwen3-4B", arch_tag: "qwen3" },
+    ModelAlias { alias: "qwen3:8b", repo: "Qwen/Qwen3-8B", arch_tag: "qwen3" },
+    ModelAlias { alias: "qwen3:14b", repo: "Qwen/Qwen3-14B", arch_tag: "qwen3" },
+    ModelAlias { alias: "qwen3:32b", repo: "Qwen/Qwen3-32B", arch_tag: "qwen3" },
+    ModelAlias { alias: "qwen2.5:7b", repo: "Qwen/Qwen2.5-7B-Instruct", arch_tag: "qwen2" },
+    ModelAlias { alias: "qwen2.5:14b", repo: "Qwen/Qwen2.5-14B-Instruct", arch_tag: "qwen2" },
+    ModelAlias { alias: "qwen2.5:32b", repo: "Qwen/Qwen2.5-32B-Instruct", arch_tag: "qwen2" },
+    ModelAlias { alias: "qwen2.5-coder:0.5b", repo: "Qwen/Qwen2.5-Coder-0.5B-Instruct", arch_tag: "qwen2" },
+    ModelAlias { alias: "qwen2.5-coder:1.5b", repo: "Qwen/Qwen2.5-Coder-1.5B-Instruct", arch_tag: "qwen2" },
+    ModelAlias { alias: "qwen2.5-coder:3b", repo: "Qwen/Qwen2.5-Coder-3B-Instruct", arch_tag: "qwen2" },
+    ModelAlias { alias: "qwen2.5-coder:7b", repo: "Qwen/Qwen2.5-Coder-7B-Instruct", arch_tag: "qwen2" },
+    ModelAlias { alias: "qwen2.5-coder:14b", repo: "Qwen/Qwen2.5-Coder-14B-Instruct", arch_tag: "qwen2" },
+    ModelAlias { alias: "qwen2.5-coder:32b", repo: "Qwen/Qwen2.5-Coder-32B-Instruct", arch_tag: "qwen2" },
+    ModelAlias { alias: "deepseek-r1:7b", repo: "deepseek-ai/DeepSeek-R1-Distill-Qwen-7B", arch_tag: "qwen2" },
+    ModelAlias { alias: "deepseek-r1:14b", repo: "deepseek-ai/DeepSeek-R1-Distill-Qwen-14B", arch_tag: "qwen2" },
+    ModelAlias { alias: "deepseek-r1:32b", repo: "deepseek-ai/DeepSeek-R1-Distill-Qwen-32B", arch_tag: "qwen2" },
+    ModelAlias { alias: "smollm2:135m", repo: "HuggingFaceTB/SmolLM2-135M-Instruct", arch_tag: "llama" },
+    ModelAlias { alias: "smollm2:360m", repo: "HuggingFaceTB/SmolLM2-360M-Instruct", arch_tag: "llama" },
+    ModelAlias { alias: "smollm2:1.7b", repo: "HuggingFaceTB/SmolLM2-1.7B-Instruct", arch_tag: "llama" },
+    ModelAlias { alias: "llama3.2:1b", repo: "meta-llama/Llama-3.2-1B-Instruct", arch_tag: "llama (gated)" },
+    ModelAlias { alias: "llama3.2:3b", repo: "meta-llama/Llama-3.2-3B-Instruct", arch_tag: "llama (gated)" },
+    ModelAlias { alias: "muse-glimmer:30b", repo: "meta-models/Muse-Glimmer-1.5-30B", arch_tag: "muse_glimmer (text-only)" },
+    ModelAlias { alias: "nemotron-cascade:30b", repo: "nvidia/Nemotron-Labs-Cascade-3-30B-A3B", arch_tag: "nemotron_h (Mamba-2+MoE)" }
   ]
+end
+
+struct PreflightInfo
+  ok: Bool
+  arch: String
+  family: String
+  reason: String
+  is_multimodal: Bool
+end
+
+def is_supported_dense_arch(low: String) -> Bool
+  low == "llama" or low == "qwen2" or low == "qwen3" or low == "mistral" or low == "smollm2" or low == "smollm" or low == "codellama" or low == "yi" or low == "internlm2" or low == "olmo2" or low == "deepseek" or low == "granite"
+end
+
+def is_safetensors_filename(name: String) -> Bool
+  str.ends_with(str.to_lower(name), ".safetensors")
+end
+
+def preflight_config_json(cfg_json: String) -> PreflightInfo
+  root = match json.parse(cfg_json)
+  when .ok(v)
+    v
+  when .err(e)
+    return PreflightInfo { ok: false, arch: "", family: "invalid", reason: "invalid config.json: #{e}", is_multimodal: false }
+  end
+  top_arch = str.to_lower(json.obj_get_str(root, "model_type") ?? "")
+  tc = json.obj_get(root, "text_config")
+  cfg_obj = root
+  if tc != nil and json.as_obj(tc) != nil
+    cfg_obj = tc
+  end
+  arch = top_arch
+  if arch.len == 0
+    arch = str.to_lower(json.obj_get_str(cfg_obj, "model_type") ?? "")
+  end
+  if arch.len == 0
+    return PreflightInfo { ok: false, arch: "unknown", family: "unknown", reason: "config.json missing 'model_type'", is_multimodal: false }
+  end
+
+  # Reject pre-quantized formats hlinfer cannot decode directly (only BF16/FP16/FP32 safetensors supported)
+  qc = json.obj_get(root, "quantization_config")
+  if qc != nil and json.as_obj(qc) != nil
+    qm = str.to_lower(json.obj_get_str(qc, "quant_method") ?? "unknown")
+    return PreflightInfo { ok: false, arch: arch, family: "quantized", reason: "unsupported pre-quantized checkpoint (quant_method='#{qm}'); use unquantized BF16/FP16/FP32 .safetensors", is_multimodal: false }
+  end
+
+  if arch == "nemotron_h"
+    if json.obj_get_i64(root, "hidden_size") == nil or json.obj_get_i64(root, "num_hidden_layers") == nil or json.obj_get_i64(root, "vocab_size") == nil
+      return PreflightInfo { ok: false, arch: arch, family: "nemotron_h", reason: "nemotron_h config.json missing required dimensions", is_multimodal: false }
+    end
+    return PreflightInfo { ok: true, arch: arch, family: "nemotron_h", reason: "hybrid Mamba-2 + MoE + NoPE GQA", is_multimodal: false }
+  end
+
+  if arch == "muse_glimmer"
+    h_opt = json.obj_get_i64(cfg_obj, "hidden_size")
+    l_opt = json.obj_get_i64(cfg_obj, "num_hidden_layers")
+    v_opt = json.obj_get_i64(cfg_obj, "vocab_size")
+    if h_opt == nil or l_opt == nil or v_opt == nil
+      return PreflightInfo { ok: false, arch: arch, family: "muse_glimmer", reason: "muse_glimmer config.json missing text_config dimensions", is_multimodal: true }
+    end
+    return PreflightInfo { ok: true, arch: arch, family: "muse_glimmer", reason: "text-only mode (vision tower skipped, 3:1 sliding-window RoPE + global NoPE + gated attn)", is_multimodal: true }
+  end
+
+  # Check for unsupported MoE checkpoints on non-nemotron architectures
+  exp_n = json.obj_get_i64(cfg_obj, "num_local_experts") ?? 0
+  routed_n = json.obj_get_i64(cfg_obj, "n_routed_experts") ?? 0
+  num_exp = json.obj_get_i64(cfg_obj, "num_experts") ?? 0
+  if exp_n > 1 or routed_n > 1 or num_exp > 1
+    return PreflightInfo { ok: false, arch: arch, family: "moe", reason: "unsupported MoE architecture '#{arch}' (only nemotron_h MoE is implemented)", is_multimodal: false }
+  end
+
+  if !is_supported_dense_arch(arch)
+    return PreflightInfo { ok: false, arch: arch, family: "unsupported", reason: "unsupported model_type '#{arch}' (supported: llama/qwen2/qwen3/mistral/smollm2/codellama/yi/internlm2/olmo2/granite/deepseek-dense, muse_glimmer, nemotron_h)", is_multimodal: false }
+  end
+
+  h_opt = json.obj_get_i64(cfg_obj, "hidden_size")
+  i_opt = json.obj_get_i64(cfg_obj, "intermediate_size")
+  l_opt = json.obj_get_i64(cfg_obj, "num_hidden_layers")
+  a_opt = json.obj_get_i64(cfg_obj, "num_attention_heads")
+  v_opt = json.obj_get_i64(cfg_obj, "vocab_size")
+  if h_opt == nil or i_opt == nil or l_opt == nil or a_opt == nil or v_opt == nil
+    return PreflightInfo { ok: false, arch: arch, family: "dense", reason: "config.json missing required dense transformer dimensions", is_multimodal: false }
+  end
+  PreflightInfo { ok: true, arch: arch, family: "dense", reason: "dense causal GQA transformer", is_multimodal: false }
+end
+
+def detect_model_arch(model_dir: String) -> String
+  txt = fs.read_file(path.join(model_dir, "config.json"))
+  if txt == nil
+    return ""
+  end
+  match json.parse(txt)
+  when .ok(root)
+    str.to_lower(json.obj_get_str(root, "model_type") ?? "")
+  when .err(_)
+    ""
+  end
 end
 
 def resolve_hf_repo(spec: String) -> String
@@ -341,9 +447,24 @@ def apply_attn_post(q: Ptr[F32], kp: Ptr[F32], vp: Ptr[F32], lw: hlm.Transformer
   end
   if qk.q_norm.len == hd
     apply_head_rmsnorm(q, qk.q_norm.ptr, cfg.n_heads, hd, eps)
+  elsif cfg.use_weightless_qk_norm
+    h: Usize = 0
+    while h < cfg.n_heads
+      hlm.rmsnorm_noscale(&q[h * hd], &q[h * hd], hd, eps)
+      h += 1
+    end
   end
   if qk.k_norm.len == hd
     apply_head_rmsnorm(kp, qk.k_norm.ptr, cfg.n_kv_heads, hd, eps)
+  elsif cfg.use_weightless_qk_norm
+    kh: Usize = 0
+    while kh < cfg.n_kv_heads
+      hlm.rmsnorm_noscale(&kp[kh * hd], &kp[kh * hd], hd, eps)
+      kh += 1
+    end
+  end
+  if !lw.use_rope
+    return
   end
   if rope_scale > 1.0
     if cfg.rope_neox
@@ -374,40 +495,80 @@ def forward_token_nogc(w: hlw.TransformerWeights, qkn: Slice[QkNormLayer], tok_i
   xb_len = math.max_i64(dim.to_i64, q_dim.to_i64).to_usize
   qx_bytes = ((math.max_i64(xb_len.to_i64, cfg.hidden_dim.to_i64).to_usize + 255) / 32) * 36 + 260
 
-  with_arena((dim * 2 + xb_len + cfg.hidden_dim * 2 + q_dim + pos + 1) * 4 + qx_bytes + 512) do |scratch|
+  with_arena((dim * 2 + xb_len * 2 + cfg.hidden_dim * 2 + q_dim * 2 + pos + 1) * 4 + qx_bytes + 512) do |scratch|
     x = scratch.alloc_slice[F32](dim)
     xb = scratch.alloc_slice[F32](xb_len)
     xb2 = scratch.alloc_slice[F32](dim)
     hb = scratch.alloc_slice[F32](cfg.hidden_dim)
     hb2 = scratch.alloc_slice[F32](cfg.hidden_dim)
     q = scratch.alloc_slice[F32](q_dim)
+    gate_buf = scratch.alloc_slice[F32](q_dim)
     scores = scratch.alloc_slice[F32](pos + 1)
     qx = scratch.alloc_slice[U8](qx_bytes)
 
     hlm.copy_f32(x.ptr, &w.embed_tokens.ptr[tok_id * dim], dim)
     eps = cfg.rms_norm_eps.to_f32
+    if cfg.use_embed_norm
+      hlm.rmsnorm_noscale(x.ptr, x.ptr, dim, eps)
+    end
+    q_scale = 0.0.to_f32
+    if cfg.qk_scale_factor != 1.0
+      q_scale = (cfg.qk_scale_factor / math.sqrt(hd.to_f64)).to_f32
+    end
     layer_kv = cfg.max_seq * kv_dim
     for l in 0..w.layers.len
       lw = w.layers[l]
       kp = &k_cache[l * layer_kv + pos * kv_dim]
       vp = &v_cache[l * layer_kv + pos * kv_dim]
-      hlm.rmsnorm(x.ptr, lw.attn_norm.ptr, xb.ptr, dim, eps)
+      if cfg.rmsnorm_unit_offset
+        hlm.rmsnorm_unit_offset(x.ptr, lw.attn_norm.ptr, xb.ptr, dim, eps)
+      else
+        hlm.rmsnorm(x.ptr, lw.attn_norm.ptr, xb.ptr, dim, eps)
+      end
       gemv_nogc(lw.wq, w.quant_mode, xb.ptr, qx.ptr, q.ptr)
       gemv_nogc(lw.wk, w.quant_mode, xb.ptr, qx.ptr, kp)
       gemv_nogc(lw.wv, w.quant_mode, xb.ptr, qx.ptr, vp)
       apply_attn_post(q.ptr, kp, vp, lw, qkn[l], cfg, hd, q_dim, kv_dim, pos, eps, rope_scale)
-      hlm.gqa_attention_decode(q.ptr, &k_cache[l * layer_kv], &v_cache[l * layer_kv], xb.ptr, cfg.n_heads, cfg.n_kv_heads, hd, pos + 1, scores.ptr)
+      win: Usize = 0
+      if lw.is_sliding
+        win = cfg.sliding_window
+      end
+      if win > 0 or q_scale > 0.0.to_f32
+        hlm.gqa_attention_decode_window(q.ptr, &k_cache[l * layer_kv], &v_cache[l * layer_kv], xb.ptr, cfg.n_heads, cfg.n_kv_heads, hd, pos + 1, win, q_scale, scores.ptr)
+      else
+        hlm.gqa_attention_decode(q.ptr, &k_cache[l * layer_kv], &v_cache[l * layer_kv], xb.ptr, cfg.n_heads, cfg.n_kv_heads, hd, pos + 1, scores.ptr)
+      end
+      if lw.attn_gate.rows > 0
+        if cfg.rmsnorm_unit_offset
+          hlm.rmsnorm_unit_offset(x.ptr, lw.attn_norm.ptr, hb.ptr, dim, eps)
+        else
+          hlm.rmsnorm(x.ptr, lw.attn_norm.ptr, hb.ptr, dim, eps)
+        end
+        gemv_nogc(lw.attn_gate, w.quant_mode, hb.ptr, qx.ptr, gate_buf.ptr)
+        hlm.sigmoid_gate_inplace(xb.ptr, gate_buf.ptr, cfg.n_heads, hd, lw.attn_gate.rows)
+      end
       gemv_nogc(lw.wo, w.quant_mode, xb.ptr, qx.ptr, xb2.ptr)
       hlm.vec_add_inplace(x.ptr, xb2.ptr, dim)
-      hlm.rmsnorm(x.ptr, lw.ffn_norm.ptr, xb.ptr, dim, eps)
+      if cfg.rmsnorm_unit_offset
+        hlm.rmsnorm_unit_offset(x.ptr, lw.ffn_norm.ptr, xb.ptr, dim, eps)
+      else
+        hlm.rmsnorm(x.ptr, lw.ffn_norm.ptr, xb.ptr, dim, eps)
+      end
       gemv_nogc(lw.w1, w.quant_mode, xb.ptr, qx.ptr, hb.ptr)
       gemv_nogc(lw.w3, w.quant_mode, xb.ptr, qx.ptr, hb2.ptr)
       hlm.swiglu_inplace(hb.ptr, hb2.ptr, cfg.hidden_dim)
       gemv_nogc(lw.w2, w.quant_mode, hb.ptr, qx.ptr, xb2.ptr)
       hlm.vec_add_inplace(x.ptr, xb2.ptr, dim)
     end
-    hlm.rmsnorm(x.ptr, w.out_norm.ptr, xb.ptr, dim, eps)
+    if cfg.rmsnorm_unit_offset
+      hlm.rmsnorm_unit_offset(x.ptr, w.out_norm.ptr, xb.ptr, dim, eps)
+    else
+      hlm.rmsnorm(x.ptr, w.out_norm.ptr, xb.ptr, dim, eps)
+    end
     gemv_nogc(w.lm_head, w.quant_mode, xb.ptr, qx.ptr, logits)
+    if cfg.output_multiplier != 1.0 or cfg.final_logit_softcapping > 0.0
+      hlm.apply_logit_softcap_inplace(logits, cfg.vocab_size, cfg.output_multiplier, cfg.final_logit_softcapping)
+    end
   end
   true
 end
@@ -698,7 +859,7 @@ def save_hlmap(cache_path: String, m: InferModel, fp: U64) -> Bool
   defer Heap.free_slice(hdr)
   zero_hdr64(hdr)
   for mi in 0..8
-    hdr[mi] = "HLMAP001"[mi]
+    hdr[mi] = "HLMAP002"[mi]
   end
   hq: U64 = 0
   if m.has_qk_norm
@@ -715,9 +876,19 @@ def save_hlmap(cache_path: String, m: InferModel, fp: U64) -> Bool
     for sl in [lw.attn_norm, lw.ffn_norm, lw.bq, lw.bk, lw.bv, m.qk_norms[li].q_norm, m.qk_norms[li].k_norm]
       ok = ok and write_pad64(f, hdr, sl.ptr.as_ptr[Void](), sl.len * 4)
     end
-    for ls in [lw.wq, lw.wk, lw.wv, lw.wo, lw.w1, lw.w3, lw.w2]
+    for ls in [lw.wq, lw.wk, lw.wv, lw.wo, lw.w1, lw.w3, lw.w2, lw.attn_gate]
       ok = ok and write_lin(f, hdr, ls)
     end
+    zero_hdr64(hdr)
+    flags: U64 = 0
+    if lw.is_sliding
+      flags |= 1
+    end
+    if lw.use_rope
+      flags |= 2
+    end
+    hlp.write_u64_le(hdr.ptr, 0, flags)
+    ok = ok and result.is_ok(f.write_all(hdr))
     if !ok
       break
     end
@@ -768,7 +939,7 @@ def map_lin(reg: MmapRegion, off: Ptr[Usize]) -> Result[hlm.LinearStorage, Strin
 end
 
 def parse_hlmap(reg: MmapRegion, meta: hlw.CheckpointMeta, tok: hltok.BpeTokenizer, quant_mode: I32, fp: U64, mdir: String) -> Result[InferModel, String]
-  if reg.len < 64 or String.from_bytes(reg.ptr, 8) != "HLMAP001" or bitcast[I64](hlp.read_u64_le(reg.ptr, 8)).to_i32 != quant_mode or hlp.read_u64_le(reg.ptr, 16).to_usize != meta.cfg.n_layers or hlp.read_u64_le(reg.ptr, 40) != fp
+  if reg.len < 64 or String.from_bytes(reg.ptr, 8) != "HLMAP002" or bitcast[I64](hlp.read_u64_le(reg.ptr, 8)).to_i32 != quant_mode or hlp.read_u64_le(reg.ptr, 16).to_usize != meta.cfg.n_layers or hlp.read_u64_le(reg.ptr, 40) != fp
     return Result[InferModel, String].err("stale hlmap")
   end
   has_qk = hlp.read_u64_le(reg.ptr, 24) != 0
@@ -784,14 +955,23 @@ def parse_hlmap(reg: MmapRegion, meta: hlw.CheckpointMeta, tok: hltok.BpeTokeniz
     for _k in 0..7
       f7.push(map_f32(reg, &off)?)
     end
-    l7 = Array[hlm.LinearStorage].new()
-    for _k in 0..7
-      l7.push(map_lin(reg, &off)?)
+    l8 = Array[hlm.LinearStorage].new()
+    for _k in 0..8
+      l8.push(map_lin(reg, &off)?)
     end
-    lw = hlm.TransformerLayerWeights.new(f7[0], f7[1], l7[0], l7[1], l7[2], l7[3], l7[4], l7[5], l7[6])
+    if off + 64 > reg.len
+      return Result[InferModel, String].err("hlmap truncated")
+    end
+    flags = hlp.read_u64_le(reg.ptr, off)
+    off += 64
+    lw = hlm.TransformerLayerWeights.new(f7[0], f7[1], l8[0], l8[1], l8[2], l8[3], l8[4], l8[5], l8[6])
     if f7[2].len > 0 or f7[3].len > 0 or f7[4].len > 0
       lw.set_qkv_bias(f7[2], f7[3], f7[4])
     end
+    if l8[7].rows > 0
+      lw.set_attn_gate(l8[7])
+    end
+    lw.set_layer_attention((flags & 1) != 0, (flags & 2) != 0)
     layers.push(lw)
     qkn_tmp.push(QkNormLayer { q_norm: f7[5], k_norm: f7[6] })
   end
@@ -886,6 +1066,8 @@ end
 
 def advance_token(m: InferModel, sess: hlsamp.TransformerSession, threads: I32, tok_id: Usize) -> Result[Bool, String]
   use_gpu = m.gpu_state != nil
+  cfg = m.weights.cfg()
+  is_hybrid = cfg.use_embed_norm or cfg.rmsnorm_unit_offset or cfg.use_weightless_qk_norm or cfg.sliding_window > 0 or cfg.qk_scale_factor != 1.0 or cfg.output_multiplier != 1.0 or cfg.final_logit_softcapping > 0.0
   if !use_gpu and threads <= 1
     if !forward_token_nogc(m.weights, m.qk_norms, tok_id, sess.pos, sess.k_cache.ptr, sess.v_cache.ptr, sess.logits.ptr, m.rope_scale_factor)
       return Result[Bool, String].err("KV cache limit reached")
@@ -893,10 +1075,9 @@ def advance_token(m: InferModel, sess: hlsamp.TransformerSession, threads: I32, 
     sess.pos += 1
     sess.history.push(tok_id)
     return Result[Bool, String].ok(true)
-  elsif !use_gpu and !m.has_qk_norm and m.rope_scale_factor <= 1.0
+  elsif !use_gpu and !m.has_qk_norm and !is_hybrid and m.rope_scale_factor <= 1.0
     return sess.step_token(tok_id)
   end
-  cfg = m.weights.cfg()
   if sess.pos >= cfg.max_seq
     return Result[Bool, String].err("KV cache limit reached")
   end
@@ -904,15 +1085,26 @@ def advance_token(m: InferModel, sess: hlsamp.TransformerSession, threads: I32, 
   q_dim = cfg.q_dim()
   kv_dim = cfg.kv_dim()
   eps = cfg.rms_norm_eps.to_f32
+  q_scale = 0.0.to_f32
+  if cfg.qk_scale_factor != 1.0
+    q_scale = (cfg.qk_scale_factor / math.sqrt(hd.to_f64)).to_f32
+  end
   layer_kv = cfg.max_seq * kv_dim
   qm = m.weights.quant_mode
   gs = m.gpu_state
   hlm.embed_token_into(m.weights.embed_tokens, tok_id, cfg.dim, sess.x.ptr)
+  if cfg.use_embed_norm
+    hlm.rmsnorm_noscale(sess.x.ptr, sess.x.ptr, cfg.dim, eps)
+  end
   for l in 0..m.weights.layers.len
     lw = m.weights.layers[l]
     kp = &sess.k_cache.ptr[l * layer_kv + sess.pos * kv_dim]
     vp = &sess.v_cache.ptr[l * layer_kv + sess.pos * kv_dim]
-    hlm.rmsnorm(sess.x.ptr, lw.attn_norm.ptr, sess.xb.ptr, cfg.dim, eps)
+    if cfg.rmsnorm_unit_offset
+      hlm.rmsnorm_unit_offset(sess.x.ptr, lw.attn_norm.ptr, sess.xb.ptr, cfg.dim, eps)
+    else
+      hlm.rmsnorm(sess.x.ptr, lw.attn_norm.ptr, sess.xb.ptr, cfg.dim, eps)
+    end
     if gs != nil
       gl = gs.layers[l]
       run_linear_maybe_gpu(gs, gl.wq, sess.qpool, qm, lw.wq, sess.xb.ptr, sess.q_buf.ptr)
@@ -924,7 +1116,28 @@ def advance_token(m: InferModel, sess: hlsamp.TransformerSession, threads: I32, 
       hlm.run_linear(sess.qpool, qm, lw.wv, sess.xb.ptr, vp)
     end
     apply_attn_post(sess.q_buf.ptr, kp, vp, lw, m.qk_norms[l], cfg, hd, q_dim, kv_dim, sess.pos, eps, m.rope_scale_factor)
-    hlm.gqa_attention_decode(sess.q_buf.ptr, &sess.k_cache.ptr[l * layer_kv], &sess.v_cache.ptr[l * layer_kv], sess.xb.ptr, cfg.n_heads, cfg.n_kv_heads, hd, sess.pos + 1, sess.scores.ptr)
+    win: Usize = 0
+    if lw.is_sliding
+      win = cfg.sliding_window
+    end
+    if win > 0 or q_scale > 0.0.to_f32
+      hlm.gqa_attention_decode_window(sess.q_buf.ptr, &sess.k_cache.ptr[l * layer_kv], &sess.v_cache.ptr[l * layer_kv], sess.xb.ptr, cfg.n_heads, cfg.n_kv_heads, hd, sess.pos + 1, win, q_scale, sess.scores.ptr)
+    else
+      hlm.gqa_attention_decode(sess.q_buf.ptr, &sess.k_cache.ptr[l * layer_kv], &sess.v_cache.ptr[l * layer_kv], sess.xb.ptr, cfg.n_heads, cfg.n_kv_heads, hd, sess.pos + 1, sess.scores.ptr)
+    end
+    if lw.attn_gate.rows > 0
+      gbuf = Heap.alloc_slice[F32](lw.attn_gate.rows)
+      hnorm = Heap.alloc_slice[F32](cfg.dim)
+      if cfg.rmsnorm_unit_offset
+        hlm.rmsnorm_unit_offset(sess.x.ptr, lw.attn_norm.ptr, hnorm.ptr, cfg.dim, eps)
+      else
+        hlm.rmsnorm(sess.x.ptr, lw.attn_norm.ptr, hnorm.ptr, cfg.dim, eps)
+      end
+      hlm.run_linear(sess.qpool, qm, lw.attn_gate, hnorm.ptr, gbuf.ptr)
+      hlm.sigmoid_gate_inplace(sess.xb.ptr, gbuf.ptr, cfg.n_heads, hd, lw.attn_gate.rows)
+      Heap.free_slice(hnorm)
+      Heap.free_slice(gbuf)
+    end
     if gs != nil
       gl = gs.layers[l]
       run_linear_maybe_gpu(gs, gl.wo, sess.qpool, qm, lw.wo, sess.xb.ptr, sess.xb2.ptr)
@@ -932,7 +1145,11 @@ def advance_token(m: InferModel, sess: hlsamp.TransformerSession, threads: I32, 
       hlm.run_linear(sess.qpool, qm, lw.wo, sess.xb.ptr, sess.xb2.ptr)
     end
     hlm.vec_add_inplace(sess.x.ptr, sess.xb2.ptr, cfg.dim)
-    hlm.rmsnorm(sess.x.ptr, lw.ffn_norm.ptr, sess.xb.ptr, cfg.dim, eps)
+    if cfg.rmsnorm_unit_offset
+      hlm.rmsnorm_unit_offset(sess.x.ptr, lw.ffn_norm.ptr, sess.xb.ptr, cfg.dim, eps)
+    else
+      hlm.rmsnorm(sess.x.ptr, lw.ffn_norm.ptr, sess.xb.ptr, cfg.dim, eps)
+    end
     if gs != nil
       gl = gs.layers[l]
       run_linear_maybe_gpu(gs, gl.w1, sess.qpool, qm, lw.w1, sess.xb.ptr, sess.hb.ptr)
@@ -950,11 +1167,18 @@ def advance_token(m: InferModel, sess: hlsamp.TransformerSession, threads: I32, 
     end
     hlm.vec_add_inplace(sess.x.ptr, sess.xb2.ptr, cfg.dim)
   end
-  hlm.rmsnorm(sess.x.ptr, m.weights.out_norm.ptr, sess.xb.ptr, cfg.dim, eps)
+  if cfg.rmsnorm_unit_offset
+    hlm.rmsnorm_unit_offset(sess.x.ptr, m.weights.out_norm.ptr, sess.xb.ptr, cfg.dim, eps)
+  else
+    hlm.rmsnorm(sess.x.ptr, m.weights.out_norm.ptr, sess.xb.ptr, cfg.dim, eps)
+  end
   if gs != nil
     run_linear_maybe_gpu(gs, gs.lm_head, sess.qpool, qm, m.weights.lm_head, sess.xb.ptr, sess.logits.ptr)
   else
     hlm.run_linear(sess.qpool, qm, m.weights.lm_head, sess.xb.ptr, sess.logits.ptr)
+  end
+  if cfg.output_multiplier != 1.0 or cfg.final_logit_softcapping > 0.0
+    hlm.apply_logit_softcap_inplace(sess.logits.ptr, cfg.vocab_size, cfg.output_multiplier, cfg.final_logit_softcapping)
   end
   sess.pos += 1
   sess.history.push(tok_id)
@@ -1216,6 +1440,129 @@ def stream_download_file(raw_url: String, dest_path: String, label: String, hf_t
   Result[I64, String].err("too many redirects")
 end
 
+def filter_index_shards_for_arch(idx_path: String, dest_dir: String, is_multimodal_text_only: Bool) -> Result[Array[String], String]
+  all_shards = hls.parse_index_json_shards(idx_path, dest_dir)?
+  if !is_multimodal_text_only
+    return Result[Array[String], String].ok(all_shards)
+  end
+  txt = fs.read_file(idx_path)
+  if txt == nil
+    return Result[Array[String], String].ok(all_shards)
+  end
+  root = match json.parse(txt)
+  when .ok(v)
+    v
+  when .err(_)
+    return Result[Array[String], String].ok(all_shards)
+  end
+  wm = json.obj_get(root, "weight_map")
+  if wm == nil
+    return Result[Array[String], String].ok(all_shards)
+  end
+  fields = json.as_obj(wm)
+  if fields == nil
+    return Result[Array[String], String].ok(all_shards)
+  end
+  needed = map.StrMap.new()
+  for fe in fields
+    if !hlw.is_ignored_multimodal_tensor(fe.key)
+      sh_name = json.as_str(fe.val) ?? ""
+      if sh_name.len > 0
+        needed.set(path.basename(sh_name), "1")
+      end
+    end
+  end
+  out = Array[String].new()
+  for sp in all_shards
+    bn = path.basename(sp)
+    if needed.get(bn) != nil
+      out.push(sp)
+    else
+      eputs("  skipping vision-only shard: #{bn}")
+    end
+  end
+  if out.len == 0
+    return Result[Array[String], String].ok(all_shards)
+  end
+  Result[Array[String], String].ok(out)
+end
+
+def http_get_json_str(raw_url: String, hf_token: String?) -> Result[String, String]
+  hdrs = map.StrMap.new()
+  if hf_token != nil and hf_token.len > 0
+    hdrs.set("Authorization", "Bearer #{hf_token}")
+  end
+  hdrs.set("User-Agent", "hlinfer/#{version}")
+  resp = http.request_url("GET", raw_url, Array[U8].new().as_slice, "application/json", hdrs, 30000, 5, false)?
+  if resp.status < 200 or resp.status >= 300
+    return Result[String, String].err("HTTP #{resp.status} querying #{raw_url}")
+  end
+  Result[String, String].ok(resp.bytes().to_string)
+end
+
+def url_encode_query(s: String) -> String
+  hex = "0123456789ABCDEF"
+  out = Array[U8].new()
+  for i in 0..s.len
+    b = s[i]
+    if (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= '0' and b <= '9') or b == '-' or b == '_' or b == '.' or b == '/'
+      out.push(b)
+    elsif b == ' '
+      out.push('+')
+    else
+      out.push('%')
+      out.push(hex[(b.to_usize >> 4) & 15])
+      out.push(hex[b.to_usize & 15])
+    end
+  end
+  out.as_slice.to_string
+end
+
+def list_remote_hf_models(query: String, limit: Usize = 20) -> Result[I32, String]
+  ep = env.get_or("HF_ENDPOINT", "https://huggingface.co")
+  api_url = "#{ep}/api/models?filter=text-generation&filter=safetensors&sort=downloads&direction=-1&limit=#{limit}"
+  q = str.trim(query)
+  if q.len > 0
+    api_url = "#{api_url}&search=#{url_encode_query(q)}"
+  end
+  body = http_get_json_str(api_url, env.get("HF_TOKEN"))?
+  root = json.parse(body)?
+  arr = json.as_arr(root)
+  if arr == nil
+    return Result[I32, String].err("unexpected Hugging Face API response")
+  end
+  cdir = cache_models_dir()
+  q_note = ""
+  if q.len > 0
+    q_note = ", query: #{q}"
+  end
+  puts("Hugging Face Hub (safetensors, non-gated, sorted by downloads#{q_note}):")
+  shown: Usize = 0
+  for item in arr
+    gated = json.obj_get_bool(item, "gated") ?? false
+    priv = json.obj_get_bool(item, "private") ?? false
+    if gated or priv
+      next
+    end
+    id = json.obj_get_str(item, "id") ?? json.obj_get_str(item, "modelId") ?? ""
+    if id.len == 0
+      next
+    end
+    dls = json.obj_get_i64(item, "downloads") ?? 0
+    mark = ""
+    if fs.exists(path.join(path.join(cdir, repo_cache_slug(id)), "config.json"))
+      mark = " [cached]"
+    end
+    puts("  #{id} (#{dls} dl)#{mark}")
+    shown += 1
+  end
+  if shown == 0
+    puts("  (no matching non-gated safetensors models)")
+  end
+  puts("Pull with: hlinfer pull <owner/repo>  (preflight checks config.json before downloading shards)")
+  Result[I32, String].ok(0)
+end
+
 def pull_model(spec: String, force: Bool = false) -> Result[String, String]
   repo = resolve_hf_repo(spec)
   sl = str.index_of(repo, "/")
@@ -1228,11 +1575,23 @@ def pull_model(spec: String, force: Bool = false) -> Result[String, String]
   end
   base = "#{env.get_or("HF_ENDPOINT", "https://huggingface.co")}/#{repo}/resolve/main"
   tok = env.get("HF_TOKEN")
-  for mf in ["config.json", "tokenizer.json"]
-    mp = path.join(dest_dir, mf)
-    if force or !fs.exists(mp)
-      _ = stream_download_file("#{base}/#{mf}", mp, mf, tok)?
-    end
+  cfg_path = path.join(dest_dir, "config.json")
+  if force or !fs.exists(cfg_path)
+    _ = stream_download_file("#{base}/config.json", cfg_path, "config.json", tok)?
+  end
+  cfg_txt = fs.read_file(cfg_path)
+  if cfg_txt == nil
+    return Result[String, String].err("failed reading '#{cfg_path}'")
+  end
+  pf = preflight_config_json(cfg_txt)
+  if !pf.ok
+    return Result[String, String].err("incompatible model '#{repo}': #{pf.reason}")
+  end
+  eputs("  verified config: #{pf.arch} (#{pf.reason})")
+
+  tok_path = path.join(dest_dir, "tokenizer.json")
+  if force or !fs.exists(tok_path)
+    _ = stream_download_file("#{base}/tokenizer.json", tok_path, "tokenizer.json", tok)?
   end
   idx_path = path.join(dest_dir, "model.safetensors.index.json")
   shards = Array[String].new()
@@ -1249,9 +1608,14 @@ def pull_model(spec: String, force: Bool = false) -> Result[String, String]
     end
   end
   if fs.exists(idx_path)
-    shards = hls.parse_index_json_shards(idx_path, dest_dir)?
+    shards = filter_index_shards_for_arch(idx_path, dest_dir, pf.is_multimodal)?
   else
     shards.push(path.join(dest_dir, "model.safetensors"))
+  end
+  for sp in shards
+    if !is_safetensors_filename(sp)
+      return Result[String, String].err("refusing non-safetensors weight file '#{path.basename(sp)}'")
+    end
   end
   for sp in shards
     if force or !fs.exists(sp)
@@ -1475,6 +1839,138 @@ def opt2(ap: args.ArgParser, k1: String, k2: String, d: String) -> String
   ap.get_opt(k1) ?? ap.get_opt(k2) ?? d
 end
 
+def is_nemotron_eos(id: Usize, tok: hltok.BpeTokenizer, cfg: hlnh.NemotronConfig) -> Bool
+  if tok.eos_id >= 0 and id == tok.eos_id.to_usize
+    return true
+  end
+  for e in cfg.eos_token_ids
+    if e == id
+      return true
+    end
+  end
+  false
+end
+
+def run_nemotron_cli(cmd: String, spec: String, target: String, qmode: I32, threads: I32, max_ctx: Usize, max_tokens: Usize, ap: args.ArgParser) -> Result[I32, String]
+  if cmd == "serve" or cmd == "agent"
+    return Result[I32, String].err("nemotron_h currently supports 'chat' and 'run' modes (not '#{cmd}' yet)")
+  end
+  tok_p = path.join(target, "tokenizer.json")
+  if !fs.exists(tok_p)
+    return Result[I32, String].err("missing tokenizer.json in '#{target}'")
+  end
+  tok = hlt.load_tokenizer_json(tok_p)?
+  nw = hlnh.load_nemotron_weights(target, qmode, threads, max_ctx)?
+  defer nw.free_mem()
+  st = hlnh.NemotronState.new(nw.cfg, threads)
+  defer st.free_mem()
+  temp_val = c_strtod(opt2(ap, "temp", "t", "0.6").cstr, nil)
+  top_k_val = (str.parse_u64(ap.get_opt_or("top-k", "40")) ?? 40).to_usize
+  top_p_val = c_strtod(ap.get_opt_or("top-p", "0.9").cstr, nil)
+  seed_val = str.parse_u64(ap.get_opt_or("seed", "0")) ?? 0
+  sampler = hlt.new_sampler_config(temp_val, top_k_val, top_p_val, 0.0, 1.05, 64, seed_val)
+  sys_p = opt2(ap, "system", "s", "You are a concise, accurate coding assistant.")
+  out_f = fs.stdout_file()
+  history = Array[Usize].new()
+  if cmd == "chat" and ap.positionals.len < 2
+    puts("hlinfer nemotron_h chat (#{spec}) — /reset or /quit")
+    reader = io.BufReader.new(fs.stdin_file())
+    defer reader.close()
+    first = true
+    while true
+      _ = out_f.write_str("\n> ")
+      line_opt = match reader.read_line()
+      when .err(_)
+        break
+      when .ok(v)
+        v
+      end
+      if line_opt == nil
+        break
+      end
+      line = str.trim(line_opt)
+      if line == "/quit" or line == "/exit"
+        break
+      elsif line == "/reset"
+        st.reset()
+        history = Array[Usize].new()
+        first = true
+        puts("[state reset]")
+        next
+      elsif line.len == 0
+        next
+      end
+      prompt = ""
+      if first
+        prompt = hlt.format_chat_prompt("nemotron_h", tok, sys_p, line)
+      else
+        prompt = hlt.format_chat_followup(tok, line)
+      end
+      first = false
+      ids = tok.encode(prompt, false)
+      for id in ids
+        history.push(id)
+        _ = hlnh.nemotron_forward_token(nw, st, id)?
+      end
+      rng = hlsamp.RngState.new(sampler.seed)
+      sdec = hltok.StreamingDecoder.new(tok, true)
+      for _step in 0..max_tokens
+        nxt = hlsamp.sample_next_token(st.logits.ptr, nw.cfg.vocab_size, sampler, history, rng)
+        if is_nemotron_eos(nxt, tok, nw.cfg)
+          break
+        end
+        history.push(nxt)
+        piece = sdec.push_token(nxt)
+        if piece.len > 0
+          _ = out_f.write_str(piece)
+        end
+        if st.pos >= nw.cfg.max_seq
+          break
+        end
+        _ = hlnh.nemotron_forward_token(nw, st, nxt)?
+      end
+      tail = sdec.flush()
+      if tail.len > 0
+        _ = out_f.write_str(tail)
+      end
+      puts("")
+    end
+    return Result[I32, String].ok(0)
+  end
+  prm = Array[String].new()
+  for pi in 1..ap.positionals.len
+    prm.push(ap.positionals[pi])
+  end
+  ids = tok.encode(hlt.format_chat_prompt("nemotron_h", tok, sys_p, str.join(prm, " ")), false)
+  for id in ids
+    history.push(id)
+    _ = hlnh.nemotron_forward_token(nw, st, id)?
+  end
+  rng = hlsamp.RngState.new(sampler.seed)
+  sdec = hltok.StreamingDecoder.new(tok, true)
+  for _step in 0..max_tokens
+    nxt = hlsamp.sample_next_token(st.logits.ptr, nw.cfg.vocab_size, sampler, history, rng)
+    if is_nemotron_eos(nxt, tok, nw.cfg)
+      break
+    end
+    history.push(nxt)
+    piece = sdec.push_token(nxt)
+    if piece.len > 0
+      _ = out_f.write_str(piece)
+    end
+    if st.pos >= nw.cfg.max_seq
+      break
+    end
+    _ = hlnh.nemotron_forward_token(nw, st, nxt)?
+  end
+  tail = sdec.flush()
+  if tail.len > 0
+    _ = out_f.write_str(tail)
+  end
+  puts("")
+  Result[I32, String].ok(0)
+end
+
 def cli_run(cmd: String, start_idx: Usize, ap: args.ArgParser) -> Result[I32, String]
   threads = (str.parse_i64(opt2(ap, "threads", "T", "")) ?? default_threads().to_i64).to_i32
   if cmd == "bench"
@@ -1482,8 +1978,11 @@ def cli_run(cmd: String, start_idx: Usize, ap: args.ArgParser) -> Result[I32, St
     puts("8L GQA Bench (#{threads}T): FP32 #{fmt_f2(rep.f32_report.tok_per_sec)} | Q8_K #{fmt_f2(rep.q8kr_report.tok_per_sec)} | Q4_K #{fmt_f2(rep.q4kr_report.tok_per_sec)} tok/s")
     return Result[I32, String].ok(0)
   end
+  if cmd == "search"
+    return list_remote_hf_models(str.join(ap.positionals, " "), 25)
+  end
   if ap.positionals.len == 0
-    return Result[I32, String].err("usage: hlinfer [chat|run|serve|agent|pull] <model|dir> [prompt] [options]")
+    return Result[I32, String].err("usage: hlinfer [chat|run|serve|agent|pull|search] <model|dir> [prompt] [options]")
   end
   spec = ap.positionals[0]
   if cmd == "pull"
@@ -1515,6 +2014,19 @@ def cli_run(cmd: String, start_idx: Usize, ap: args.ArgParser) -> Result[I32, St
 
   max_tokens = (str.parse_u64(opt2(ap, "max-tokens", "n", default_max_tok_str)) ?? 512).to_usize
   max_ctx = (str.parse_u64(opt2(ap, "ctx", "c", default_ctx_str)) ?? 4096).to_usize
+
+  # Route nemotron_h checkpoints to the hybrid Mamba-2 + MoE + NoPE runtime
+  resolved_dir = spec
+  if !fs.exists(resolved_dir)
+    cand = path.join(cache_models_dir(), repo_cache_slug(resolve_hf_repo(spec)))
+    if fs.exists(path.join(cand, "config.json"))
+      resolved_dir = cand
+    end
+  end
+  if detect_model_arch(resolved_dir) == "nemotron_h"
+    return run_nemotron_cli(cmd, spec, resolved_dir, qmode, threads, max_ctx, max_tokens, ap)
+  end
+
   m = load_model(spec, qmode, threads, max_ctx, true, true)?
   defer m.free_mem()
 
@@ -1604,7 +2116,8 @@ def cli_main(argv: Array[String]) -> I32
     puts("  hlinfer <chat|run> <model|dir> [prompt] [-q q4|q8|f32] [-n N] [-c N] [-t F] [-T N] [--device cpu|gpu|auto] [--no-think]")
     puts("  hlinfer serve <model|dir> [--host 127.0.0.1] [--port 8080] [-c 8192] [-q q4|q8|f32] [-T N] [--api-key K] [--no-think]")
     puts("  hlinfer agent <model|dir> [prompt] [--cwd DIR] [--approval ask|auto|read-only] [--max-steps 24] [-c 8192] [--no-think]")
-    puts("  hlinfer <pull|list|aliases|rm|bench> [args...]")
+    puts("  hlinfer list [--remote [query]] | search [query]")
+    puts("  hlinfer <pull|aliases|rm|bench> [args...]")
     return 0
   end
   cmd = argv[1]
@@ -1612,21 +2125,44 @@ def cli_main(argv: Array[String]) -> I32
     puts("hlinfer #{version}")
     return 0
   elsif cmd == "list" or cmd == "aliases"
+    if cmd == "list" and argv.len >= 3 and (argv[2] == "--remote" or argv[2] == "-r")
+      qparts = Array[String].new()
+      for qi in 3..argv.len
+        qparts.push(argv[qi])
+      end
+      match list_remote_hf_models(str.join(qparts, " "), 25)
+      when .ok(rc)
+        return rc
+      when .err(e)
+        eputs("hlinfer: #{e}")
+        return 1
+      end
+    end
     cdir = cache_models_dir()
     puts("Cached (#{cdir}):")
+    cached_any = false
     if fs.exists(cdir)
       match fs.list_names(cdir)
       when .ok(names)
         for nm in names
           puts("  * #{nm}")
+          cached_any = true
         end
       when .err(_)
       end
     end
-    puts("Aliases:")
-    for al in builtin_aliases()
-      puts("  #{al.alias} -> #{al.repo}")
+    if !cached_any
+      puts("  (none)")
     end
+    puts("Available to pull (curated safetensors models):")
+    for al in builtin_aliases()
+      mark = ""
+      if fs.exists(path.join(path.join(cdir, repo_cache_slug(al.repo)), "config.json"))
+        mark = " [cached]"
+      end
+      puts("  #{al.alias} -> #{al.repo}  [#{al.arch_tag}]#{mark}")
+    end
+    puts("Browse Hugging Face live: hlinfer list --remote [query]  (or: hlinfer search [query])")
     return 0
   elsif cmd == "rm"
     dir = ""
@@ -1641,7 +2177,7 @@ def cli_main(argv: Array[String]) -> I32
     return 0
   end
   start_idx: Usize = 2
-  if cmd != "chat" and cmd != "run" and cmd != "pull" and cmd != "bench" and cmd != "serve" and cmd != "agent"
+  if cmd != "chat" and cmd != "run" and cmd != "pull" and cmd != "bench" and cmd != "serve" and cmd != "agent" and cmd != "search"
     start_idx = 1
   end
   ap = args.ArgParser.new()

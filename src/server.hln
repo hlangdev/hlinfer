@@ -11,6 +11,7 @@ import "std/result" as result
 import "std/str" as str
 import "std/time" as time
 import chat_template
+import hv_sandbox
 
 class HttpRequest
   method: String
@@ -38,6 +39,7 @@ class ServerConfig
   no_think: Bool
   max_requests: I64
   quiet: Bool
+  hv_guard: hv_sandbox.HvClient?
 
   def initialize(
       @host: String = "127.0.0.1",
@@ -49,7 +51,8 @@ class ServerConfig
       @default_max_tokens: Usize = 2048,
       @no_think: Bool = false,
       @max_requests: I64 = 0,
-      @quiet: Bool = false
+      @quiet: Bool = false,
+      @hv_guard: hv_sandbox.HvClient? = nil
     )
   end
 end
@@ -1065,6 +1068,17 @@ def dispatch_connection(st: ServerState, stream: net.TcpStream) -> Void
   if !check_auth(st, req)
     send_error(stream, 401, "Unauthorized", "invalid or missing bearer token", "authentication_error")
     return
+  end
+  if req.method == "POST"
+    hg = st.cfg.hv_guard
+    if hg != nil
+      match hg.check_http_request(req.body)
+      when .ok(_)
+      when .err(e)
+        send_error(stream, 400, "Bad Request", e, "policy_rejected")
+        return
+      end
+    end
   end
   if req.method == "GET" and (req.path == "/v1/models" or req.path == "/models")
     handle_models(st, stream)

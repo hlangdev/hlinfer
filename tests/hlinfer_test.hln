@@ -340,8 +340,8 @@ def test_cli_entrypoints() -> Void
   test.assert(inf.cli_main(["hlinfer", "list"]) == 0, "cli list")
   test.assert(inf.cli_main(["hlinfer", "bench", "-T", "2"]) == 0, "cli bench")
   test.assert(inf.cli_main(["hlinfer", "run", "/nonexistent/model/dir", "--no-think"]) != 0, "cli nonexistent errs cleanly")
-  test.assert(inf.cli_main(["hlinfer", "serve"]) != 0, "cli serve missing model errs")
-  test.assert(inf.cli_main(["hlinfer", "agent"]) != 0, "cli agent missing model errs")
+  test.assert(inf.cli_main(["hlinfer", "serve"], false) != 0, "cli serve missing model errs")
+  test.assert(inf.cli_main(["hlinfer", "agent"], false) != 0, "cli agent missing model errs")
 end
 
 def test_new_coding_aliases_and_device_modes() -> Void
@@ -374,6 +374,70 @@ def test_new_coding_aliases_and_device_modes() -> Void
     test.fail("unknown device should error")
   when .err(_)
   end
+
+  sel_dir = path.join(fs.temp_dir(), "hlinfer_selector_test")
+  cleanup_dir(sel_dir)
+  defer cleanup_dir(sel_dir)
+  ready_dir = path.join(sel_dir, "Qwen--Qwen2.5-Coder-7B-Instruct")
+  part_dir = path.join(sel_dir, "nvidia--Nemotron-Labs-Cascade-3-30B-A3B")
+  empty_dir = path.join(sel_dir, "meta-llama--Llama-3.2-3B-Instruct")
+  _ = fs.mkdir_all(ready_dir)
+  _ = fs.mkdir_all(part_dir)
+  _ = fs.mkdir_all(empty_dir)
+  _ = fs.write_file(path.join(ready_dir, "config.json"), "{}")
+  _ = fs.write_file(path.join(ready_dir, "tokenizer.json"), "{}")
+  _ = fs.write_file(path.join(ready_dir, "model.safetensors"), "x")
+  _ = fs.write_file(path.join(part_dir, "config.json"), "{}")
+  _ = fs.write_file(path.join(part_dir, "tokenizer.json"), "{}")
+  _ = fs.write_file(path.join(part_dir, "model-00001.safetensors.part"), "x")
+  _ = fs.write_file(path.join(empty_dir, "config.json"), "{}")
+
+  entries = inf.build_selector_entries(sel_dir)
+  test.assert(entries.len > 2, "selector populates entries")
+  test.assert(entries[0].ready and entries[0].target == "Qwen/Qwen2.5-Coder-7B-Instruct", "ready model appears first")
+  saw_partial = false
+  saw_dup_ready = false
+  for i in 1..entries.len
+    if entries[i].target == "Qwen/Qwen2.5-Coder-7B-Instruct" or entries[i].target == "qwen2.5-coder:7b" or entries[i].target == "coder"
+      saw_dup_ready = true
+    end
+    if entries[i].target == "nemotron-cascade:30b" and entries[i].status == "resume"
+      saw_partial = true
+    end
+  end
+  test.assert(!saw_dup_ready, "selector deduplicates already-ready aliases")
+  test.assert(saw_partial, "selector marks partial download as resume")
+
+  match inf.parse_selector_choice("", entries)
+  when .ok(v)
+    test.assert(v == entries[0].target, "empty choice selects entry 1")
+  when .err(e)
+    test.fail("empty choice err: #{e}")
+  end
+  match inf.parse_selector_choice("2", entries)
+  when .ok(v)
+    test.assert(v == entries[1].target, "numeric choice selects entry 2")
+  when .err(e)
+    test.fail("choice 2 err: #{e}")
+  end
+  match inf.parse_selector_choice("q", entries)
+  when .ok(v)
+    test.assert(v == "", "q quits selector")
+  when .err(e)
+    test.fail("q err: #{e}")
+  end
+  match inf.parse_selector_choice("qwen2.5-coder:14b", entries)
+  when .ok(v)
+    test.assert(v == "qwen2.5-coder:14b", "alias passes through")
+  when .err(e)
+    test.fail("alias err: #{e}")
+  end
+  match inf.parse_selector_choice("999", entries)
+  when .ok(_)
+    test.fail("out-of-range choice should error")
+  when .err(_)
+  end
+  test.assert(inf.display_model_name("/tmp/Qwen--Qwen2.5-Coder-7B-Instruct") == "Qwen/Qwen2.5-Coder-7B-Instruct", "display_model_name formats slug")
 end
 
 def test_kv_prefix_reuse_bit_identical() -> Void

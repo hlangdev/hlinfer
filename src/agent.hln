@@ -7,6 +7,7 @@ import "std/io" as io
 import "std/result" as result
 import "std/str" as str
 import chat_template
+import hv_sandbox
 import tools
 
 class AgentConfig
@@ -22,6 +23,7 @@ class AgentConfig
   no_color: Bool
   extra_system: String
   quiet: Bool
+  hv_guard: hv_sandbox.HvClient?
 
   def initialize(
       @cwd: String,
@@ -35,7 +37,8 @@ class AgentConfig
       @no_think: Bool = false,
       @no_color: Bool = false,
       @extra_system: String = "",
-      @quiet: Bool = false
+      @quiet: Bool = false,
+      @hv_guard: hv_sandbox.HvClient? = nil
     )
   end
 end
@@ -244,7 +247,7 @@ def run_agent_turn(
 end
 
 def run_agent_oneshot(backend: chat_template.GenBackend, initial_prompt: String, cfg: AgentConfig) -> Result[I32, String]
-  ws = tools.ToolWorkspace.new(cfg.cwd, cfg.approval_mode)
+  ws = tools.ToolWorkspace.new(cfg.cwd, cfg.approval_mode, false, 16384, cfg.hv_guard)
   messages = Array[chat_template.ChatMessage].new()
   out_f = fs.stdout_file()
   err_f = fs.stderr_file()
@@ -279,7 +282,7 @@ def run_agent_oneshot(backend: chat_template.GenBackend, initial_prompt: String,
 end
 
 def run_agent_interactive(backend: chat_template.GenBackend, cfg: AgentConfig) -> I32
-  ws = tools.ToolWorkspace.new(cfg.cwd, cfg.approval_mode)
+  ws = tools.ToolWorkspace.new(cfg.cwd, cfg.approval_mode, false, 16384, cfg.hv_guard)
   messages = Array[chat_template.ChatMessage].new()
   c_b = agent_ansi(cfg.no_color, "1")
   c_c = agent_ansi(cfg.no_color, "36")

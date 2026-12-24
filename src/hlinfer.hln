@@ -28,6 +28,7 @@ import "hltensor/tokenizer" as hltok
 import "hltensor/weights" as hlw
 import "hltensor/nemotron" as hlnh
 import chat_template
+import hv_sandbox
 import tools
 import server
 import agent
@@ -47,6 +48,10 @@ extern "C" def c_strtod(s: Ptr[U8], endp: Ptr[Void]?) -> F64 = "strtod"
 extern "C" def c_mmap(addr: Usize, len: Usize, prot: I32, flags: I32, fd: I32, off: I64) -> Usize = "mmap"
 @[cfg(not(windows))]
 extern "C" def c_munmap(addr: Ptr[U8], len: Usize) -> I32 = "munmap"
+@[cfg(not(windows))]
+extern "C" def c_isatty(fd: I32) -> I32 = "isatty"
+@[cfg(windows)]
+extern "C" def c_isatty(fd: I32) -> I32 = "_isatty"
 
 struct ModelAlias
   alias: String
@@ -69,6 +74,7 @@ def builtin_aliases() -> Array[ModelAlias]
     ModelAlias { alias: "qwen2.5-coder:1.5b", repo: "Qwen/Qwen2.5-Coder-1.5B-Instruct", arch_tag: "qwen2" },
     ModelAlias { alias: "qwen2.5-coder:3b", repo: "Qwen/Qwen2.5-Coder-3B-Instruct", arch_tag: "qwen2" },
     ModelAlias { alias: "qwen2.5-coder:7b", repo: "Qwen/Qwen2.5-Coder-7B-Instruct", arch_tag: "qwen2" },
+    ModelAlias { alias: "coder", repo: "Qwen/Qwen2.5-Coder-7B-Instruct", arch_tag: "qwen2" },
     ModelAlias { alias: "qwen2.5-coder:14b", repo: "Qwen/Qwen2.5-Coder-14B-Instruct", arch_tag: "qwen2" },
     ModelAlias { alias: "qwen2.5-coder:32b", repo: "Qwen/Qwen2.5-Coder-32B-Instruct", arch_tag: "qwen2" },
     ModelAlias { alias: "deepseek-r1:7b", repo: "deepseek-ai/DeepSeek-R1-Distill-Qwen-7B", arch_tag: "qwen2" },
@@ -704,15 +710,19 @@ def upload_linear_to_gpu(gpu: hlgpu_t.TensorGpu, ls: hlm.LinearStorage, fallback
     return gpu.upload_weights_q8_0(ls.q_data.ptr, ls.rows, ls.cols)
   elsif eff == quant_q4 and ls.q_data.len > 0 and (ls.cols & 31) == 0
     return gpu.upload_weights_q4_0(ls.q_data.ptr, ls.rows, ls.cols)
+  elsif eff == quant_q8k_rep and ls.q_data.len > 0 and (ls.cols & 255) == 0
+    return gpu.upload_weights_q8_k_rep(ls.q_data.ptr, ls.rows, ls.cols)
+  elsif eff == quant_q4k_rep and ls.q_data.len > 0 and (ls.cols & 255) == 0
+    return gpu.upload_weights_q4_k_rep(ls.q_data.ptr, ls.rows, ls.cols)
   end
   nil
 end
 
 def try_attach_gpu(m: InferModel, strict: Bool) -> Result[Bool, String]
   qm = m.weights.quant_mode
-  if qm != quant_f32 and qm != quant_q8 and qm != quant_q4
+  if qm != quant_f32 and qm != quant_q8 and qm != quant_q4 and qm != quant_q8k_rep and qm != quant_q4k_rep
     if strict
-      return Result[Bool, String].err("Vulkan GPU backend supports f32, q8_0, and q4_0 weights (pass -q q4_0, -q q8_0, or -q f32)")
+      return Result[Bool, String].err("Vulkan GPU backend supports f32, q8, q4, q8_0, and q4_0 weights")
     end
     return Result[Bool, String].ok(false)
   end
@@ -1344,6 +1354,209 @@ def repo_cache_slug(repo: String) -> String
   str.join(str.split(repo, '/'), "--")
 end
 
+def display_model_name(model_dir: String) -> String
+  base = path.basename(model_dir)
+  if base.len == 0
+    return model_dir
+  end
+  sep = str.index_of(base, "--")
+  if sep != nil and sep > 0 and sep + 2 < base.len
+    owner = base.slice(0, sep).to_string
+    name = base.slice(sep + 2, base.len).to_string
+    return "#{owner}/#{name}"
+  end
+  base
+end
+
+struct SelectorEntry
+  target: String
+  label: String
+  status: String
+  ready: Bool
+end
+
+def cached_model_state(dir: String) -> String
+  if !fs.exists(path.join(dir, "config.json")) or !fs.exists(path.join(dir, "tokenizer.json"))
+    return ""
+  end
+  has_single = false
+  has_index = false
+  has_shard = false
+  has_part = false
+  match fs.list_names(dir)
+  when .ok(names)
+    for nm in names
+      low = str.to_lower(nm)
+      if str.ends_with(low, ".part")
+        has_part = true
+      elsif nm == "model.safetensors"
+        has_single = true
+      elsif nm == "model.safetensors.index.json"
+        has_index = true
+      elsif str.ends_with(low, ".safetensors")
+        has_shard = true
+      end
+    end
+  when .err(_)
+    return ""
+  end
+  if has_part
+    return "partial"
+  end
+  if has_single or (has_index and has_shard)
+    return "ready"
+  end
+  ""
+end
+
+def alias_for_repo(repo: String) -> String
+  for al in builtin_aliases()
+    if al.repo == repo
+      return al.alias
+    end
+  end
+  ""
+end
+
+def build_selector_entries(cache_dir: String) -> Array[SelectorEntry]
+  out = Array[SelectorEntry].new()
+  seen = map.Map[String, Bool].new()
+  if fs.exists(cache_dir)
+    match fs.list_names(cache_dir)
+    when .ok(names)
+      for nm in names
+        dir = path.join(cache_dir, nm)
+        st = cached_model_state(dir)
+        if st == "ready"
+          repo = display_model_name(dir)
+          al = alias_for_repo(repo)
+          lbl = repo
+          if al.len > 0
+            lbl = "#{repo} (#{al})"
+          end
+          seen.set(repo, true)
+          out.push(SelectorEntry { target: repo, label: lbl, status: "ready", ready: true })
+        end
+      end
+    when .err(_)
+    end
+  end
+  for al in builtin_aliases()
+    if seen.get(al.repo) == true
+      next
+    end
+    seen.set(al.repo, true)
+    st = cached_model_state(path.join(cache_dir, repo_cache_slug(al.repo)))
+    status = "download"
+    if st == "partial"
+      status = "resume"
+    end
+    out.push(SelectorEntry { target: al.alias, label: "#{al.repo} (#{al.alias})", status: status, ready: false })
+  end
+  out
+end
+
+def parse_selector_choice(raw: String, entries: Array[SelectorEntry]) -> Result[String, String]
+  s = str.trim(raw)
+  if s == "q" or s == "quit" or s == "exit"
+    return Result[String, String].ok("")
+  end
+  if s.len == 0
+    if entries.len > 0
+      return Result[String, String].ok(entries[0].target)
+    end
+    return Result[String, String].err("no models available")
+  end
+  idx_opt = str.parse_u64(s)
+  if idx_opt != nil
+    idx = idx_opt
+    if idx >= 1 and idx <= entries.len.to_u64
+      return Result[String, String].ok(entries[(idx - 1).to_usize].target)
+    end
+    return Result[String, String].err("invalid selection '#{s}' (enter 1-#{entries.len})")
+  end
+  Result[String, String].ok(s)
+end
+
+def read_line_unbuffered(f: fs.File) -> Result[String?, String]
+  bytes = Array[U8].new()
+  buf = Heap.alloc_slice[U8](1)
+  defer Heap.free_slice(buf)
+  while true
+    n = f.read(buf)?
+    if n == 0
+      if bytes.len == 0
+        return Result[String?, String].ok(nil)
+      end
+      break
+    end
+    b = buf[0]
+    if b == '\n'.to_u8
+      break
+    end
+    if b != '\r'.to_u8
+      bytes.push(b)
+    end
+  end
+  Result[String?, String].ok(bytes.as_slice.to_string)
+end
+
+def select_model_interactive(no_color: Bool) -> Result[String, String]
+  c_b = ansi(no_color, "1")
+  c_c = ansi(no_color, "36")
+  c_g = ansi(no_color, "32")
+  c_d = ansi(no_color, "2")
+  c_r = ansi(no_color, "0")
+  entries = build_selector_entries(cache_models_dir())
+  if entries.len == 0
+    return Result[String, String].err("no models available")
+  end
+  puts("#{c_b}#{c_c}Select a model:#{c_r}")
+  shown_ready_hdr = false
+  shown_dl_hdr = false
+  for i in 0..entries.len
+    e = entries[i]
+    if e.ready and !shown_ready_hdr
+      puts("#{c_d}  Ready on disk:#{c_r}")
+      shown_ready_hdr = true
+    elsif !e.ready and !shown_dl_hdr
+      puts("#{c_d}  Download / resume:#{c_r}")
+      shown_dl_hdr = true
+    end
+    num = "#{i + 1}"
+    if i + 1 < 10
+      num = " #{i + 1}"
+    end
+    tag = "#{c_d}[#{e.status}]#{c_r}"
+    if e.ready
+      tag = "#{c_g}[ready]#{c_r}"
+    end
+    puts("  #{c_b}#{num}#{c_r}) #{e.label} #{tag}")
+  end
+  out_f = fs.stdout_file()
+  in_f = fs.stdin_file()
+  while true
+    _ = out_f.write_str("\nChoice [1] (number, alias, owner/repo, or q to quit): ")
+    line_opt = match read_line_unbuffered(in_f)
+    when .err(e)
+      return Result[String, String].err("failed to read selection: #{e}")
+    when .ok(v)
+      v
+    end
+    if line_opt == nil
+      puts("")
+      return Result[String, String].ok("")
+    end
+    match parse_selector_choice(line_opt, entries)
+    when .ok(target)
+      return Result[String, String].ok(target)
+    when .err(e)
+      eputs("hlinfer: #{e}")
+    end
+  end
+  Result[String, String].ok("")
+end
+
 def stream_download_file(raw_url: String, dest_path: String, label: String, hf_token: String?) -> Result[I64, String]
   cur_url = url.parse(raw_url)?
   keep_auth = true
@@ -1782,7 +1995,8 @@ def run_interactive_tui(m: InferModel, sys_prompt: String, threads: I32, max_tok
   c_r = ansi(no_color, "0")
   cfg = m.weights.cfg()
   mib = m.weights.weight_bytes.to_f64 / 1048576.0
-  puts("#{c_b}#{c_c}hlinfer #{version}#{c_r} · #{c_b}#{m.weights.meta.arch_name}#{c_r} (#{cfg.n_layers}L · dim #{cfg.dim} · #{quant_mode_name(m.weights.quant_mode)} · #{fmt_f2(mib)} MiB · #{threads}T · ctx #{cfg.max_seq})\n#{c_d}Commands: /reset · /think · /quit#{c_r}")
+  label = display_model_name(m.model_dir)
+  puts("#{c_b}#{c_c}hlinfer #{version}#{c_r} · #{c_b}#{label}#{c_r} · #{m.device_label()} (#{cfg.n_layers}L · #{quant_mode_name(m.weights.quant_mode)} · #{fmt_f2(mib)} MiB · #{threads}T · ctx #{cfg.max_seq})\n#{c_d}Commands: /reset · /think · /quit#{c_r}")
   sess = hlt.new_transformer_session(m.weights, threads)
   defer sess.free_mem()
   reader = io.BufReader.new(fs.stdin_file())
@@ -1851,10 +2065,190 @@ def is_nemotron_eos(id: Usize, tok: hltok.BpeTokenizer, cfg: hlnh.NemotronConfig
   false
 end
 
-def run_nemotron_cli(cmd: String, spec: String, target: String, qmode: I32, threads: I32, max_ctx: Usize, max_tokens: Usize, ap: args.ArgParser) -> Result[I32, String]
-  if cmd == "serve" or cmd == "agent"
-    return Result[I32, String].err("nemotron_h currently supports 'chat' and 'run' modes (not '#{cmd}' yet)")
+class NemotronSession
+  weights: hlnh.NemotronWeights
+  state: hlnh.NemotronState
+  tokenizer: hltok.BpeTokenizer
+  history: Array[Usize]
+
+  def initialize(@weights: hlnh.NemotronWeights, @state: hlnh.NemotronState, @tokenizer: hltok.BpeTokenizer)
+    @history = Array[Usize].new()
   end
+
+  def reset() -> Void
+    @state.reset()
+    @history = Array[Usize].new()
+  end
+
+  def free_mem() -> Void
+    @state.free_mem()
+  end
+end
+
+def nemotron_generate_stream_ex(
+    ns: NemotronSession,
+    prompt_ids: Array[Usize],
+    max_new_tokens: Usize,
+    sampler: hlsamp.SamplerConfig,
+    stops: Array[String],
+    reuse_prefix: Bool,
+    on_piece: Fn(String) -> Bool
+  ) -> Result[ExtendedGenResult, String]
+  if prompt_ids.len == 0
+    return Result[ExtendedGenResult, String].err("invalid prompt length (0)")
+  end
+  if prompt_ids.len > ns.weights.cfg.max_seq
+    return Result[ExtendedGenResult, String].err("prompt length (#{prompt_ids.len}) exceeds context window (#{ns.weights.cfg.max_seq})")
+  end
+
+  # Mamba-2 SSM state cannot be rewound mid-sequence, so reuse only when
+  # the entire forwarded history is a strict prefix of prompt_ids.
+  cached_toks: Usize = 0
+  if reuse_prefix and ns.history.len > 0 and ns.history.len < prompt_ids.len
+    if common_prefix_len(ns.history, prompt_ids) == ns.history.len
+      cached_toks = ns.history.len
+    else
+      ns.reset()
+    end
+  else
+    ns.reset()
+  end
+
+  t0 = time.monotonic_ns()
+  pi = cached_toks
+  while pi < prompt_ids.len
+    id = prompt_ids[pi]
+    _ = hlnh.nemotron_forward_token(ns.weights, ns.state, id)?
+    ns.history.push(id)
+    pi += 1
+  end
+  prefill_ms = (time.monotonic_ns() - t0).to_f64 / 1000000.0
+  prefill_toks = prompt_ids.len - cached_toks
+
+  rng = hlsamp.RngState.new(sampler.seed)
+  gen_ids = Array[Usize].new()
+  sdec = hltok.StreamingDecoder.new(ns.tokenizer, true)
+  sfilt = chat_template.StopFilter.new(stops)
+  emitted_parts = Array[String].new()
+  hit_eos = false
+  hit_stop = false
+  aborted = false
+  t_dec0 = time.monotonic_ns()
+  for _step in 0..max_new_tokens
+    nxt = hlsamp.sample_next_token(ns.state.logits.ptr, ns.weights.cfg.vocab_size, sampler, ns.history, rng)
+    if is_nemotron_eos(nxt, ns.tokenizer, ns.weights.cfg)
+      hit_eos = true
+      break
+    end
+    gen_ids.push(nxt)
+    piece = sdec.push_token(nxt)
+    if piece.len > 0
+      out_piece = sfilt.push(piece)
+      if out_piece.len > 0
+        emitted_parts.push(out_piece)
+        if !on_piece(out_piece)
+          aborted = true
+          break
+        end
+      end
+      if sfilt.matched
+        hit_stop = true
+        break
+      end
+    end
+    if ns.state.pos >= ns.weights.cfg.max_seq
+      break
+    end
+    _ = hlnh.nemotron_forward_token(ns.weights, ns.state, nxt)?
+    ns.history.push(nxt)
+  end
+  if !aborted and !hit_stop
+    tail = sdec.flush()
+    if tail.len > 0
+      out_tail = sfilt.push(tail)
+      if out_tail.len > 0
+        emitted_parts.push(out_tail)
+        _ = on_piece(out_tail)
+      end
+      if sfilt.matched
+        hit_stop = true
+      end
+    end
+    rem = sfilt.flush()
+    if rem.len > 0
+      emitted_parts.push(rem)
+      _ = on_piece(rem)
+    end
+  end
+  dec_ns = time.monotonic_ns() - t_dec0
+  tps = 0.0
+  if dec_ns > 0 and gen_ids.len > 0
+    tps = gen_ids.len.to_f64 / (dec_ns.to_f64 / 1000000000.0)
+  end
+  s_reason = "length"
+  if hit_eos or hit_stop
+    s_reason = "stop"
+  end
+  full_text = str.join(emitted_parts, "")
+  if !sfilt.has_stops() and !aborted
+    full_text = ns.tokenizer.decode(gen_ids, true)
+  end
+  Result[ExtendedGenResult, String].ok(
+    ExtendedGenResult.new(
+      full_text,
+      gen_ids,
+      prompt_ids.len,
+      cached_toks,
+      prefill_toks,
+      gen_ids.len,
+      prefill_ms,
+      dec_ns.to_f64 / 1000000.0,
+      tps,
+      hit_eos,
+      hit_stop,
+      s_reason
+    )
+  )
+end
+
+def make_nemotron_gen_backend(ns: NemotronSession, model_id: String, alias_id: String) -> chat_template.GenBackend
+  chat_template.GenBackend.new(
+    model_id,
+    alias_id,
+    "nemotron_h",
+    quant_mode_name(ns.weights.quant_mode),
+    ns.weights.cfg.max_seq,
+    fn(messages: Array[chat_template.ChatMessage], tdefs: Array[chat_template.ToolDef], params: chat_template.GenParams, on_piece: Fn(String) -> Bool) -> Result[chat_template.GenOutcome, String] do
+      prompt_str = chat_template.format_chat_messages("nemotron_h", ns.tokenizer, messages, tdefs, params.no_think)
+      pids = ns.tokenizer.encode(prompt_str, false)
+      if pids.len == 0
+        return Result[chat_template.GenOutcome, String].err("encoded prompt is empty")
+      end
+      sampler = hlt.new_sampler_config(params.temperature, params.top_k, params.top_p, 0.0, 1.05, 64, params.seed)
+      gres = nemotron_generate_stream_ex(ns, pids, params.max_tokens, sampler, params.stops, true, on_piece)?
+      Result[chat_template.GenOutcome, String].ok(
+        chat_template.GenOutcome.new(
+          gres.text,
+          gres.prompt_tokens,
+          gres.cached_tokens,
+          gres.prefill_tokens,
+          gres.generated_tokens,
+          gres.prefill_ms,
+          gres.decode_ms,
+          gres.tok_per_sec,
+          gres.stop_reason,
+          ns.state.pos,
+          ns.weights.cfg.max_seq
+        )
+      )
+    end,
+    fn() -> Void do
+      ns.reset()
+    end
+  )
+end
+
+def run_nemotron_cli(cmd: String, spec: String, target: String, qmode: I32, threads: I32, max_ctx: Usize, max_tokens: Usize, ap: args.ArgParser, hv_guard: hv_sandbox.HvClient?) -> Result[I32, String]
   tok_p = path.join(target, "tokenizer.json")
   if !fs.exists(tok_p)
     return Result[I32, String].err("missing tokenizer.json in '#{target}'")
@@ -1862,16 +2256,63 @@ def run_nemotron_cli(cmd: String, spec: String, target: String, qmode: I32, thre
   tok = hlt.load_tokenizer_json(tok_p)?
   nw = hlnh.load_nemotron_weights(target, qmode, threads, max_ctx)?
   defer nw.free_mem()
-  st = hlnh.NemotronState.new(nw.cfg, threads)
-  defer st.free_mem()
-  temp_val = c_strtod(opt2(ap, "temp", "t", "0.6").cstr, nil)
+  ns = NemotronSession.new(nw, hlnh.NemotronState.new(nw.cfg, threads), tok)
+  defer ns.free_mem()
+
+  default_temp_str = "0.6"
+  if cmd == "agent"
+    default_temp_str = "0.2"
+  end
+  temp_val = c_strtod(opt2(ap, "temp", "t", default_temp_str).cstr, nil)
   top_k_val = (str.parse_u64(ap.get_opt_or("top-k", "40")) ?? 40).to_usize
   top_p_val = c_strtod(ap.get_opt_or("top-p", "0.9").cstr, nil)
   seed_val = str.parse_u64(ap.get_opt_or("seed", "0")) ?? 0
+  no_think = ap.has_flag("no-think")
+  no_color = ap.has_flag("no-color") or (env.get("NO_COLOR") != nil)
+
+  if cmd == "serve"
+    host = ap.get_opt_or("host", "127.0.0.1")
+    port_u64 = str.parse_u64(ap.get_opt_or("port", "8080")) ?? 8080
+    if port_u64 > 65535
+      return Result[I32, String].err("invalid port '#{port_u64}'")
+    end
+    api_key = ap.get_opt_or("api-key", "")
+    resolved_id = resolve_hf_repo(spec)
+    alias_id = ""
+    if resolved_id != spec and !fs.exists(spec)
+      alias_id = spec
+    end
+    backend = make_nemotron_gen_backend(ns, resolved_id, alias_id)
+    scfg = server.ServerConfig.new(host, port_u64.to_u16, api_key, temp_val, top_p_val, top_k_val, max_tokens, no_think, 0, false, hv_guard)
+    return server.serve_http(backend, scfg)
+  end
+
+  if cmd == "agent"
+    cwd = ap.get_opt_or("cwd", env.cwd())
+    if cwd.len == 0
+      cwd = "."
+    end
+    app_mode = tools.parse_approval_mode(ap.get_opt_or("approval", "ask"))?
+    max_steps = (str.parse_u64(ap.get_opt_or("max-steps", "24")) ?? 24).to_usize
+    if max_steps == 0
+      max_steps = 1
+    end
+    extra_sys = opt2(ap, "system", "s", "")
+    backend = make_nemotron_gen_backend(ns, resolve_hf_repo(spec), spec)
+    acfg = agent.AgentConfig.new(cwd, app_mode, max_steps, max_tokens, temp_val, top_p_val, top_k_val, seed_val, no_think, no_color, extra_sys, false, hv_guard)
+    if ap.positionals.len >= 2
+      prm = Array[String].new()
+      for pi in 1..ap.positionals.len
+        prm.push(ap.positionals[pi])
+      end
+      return agent.run_agent_oneshot(backend, str.join(prm, " "), acfg)
+    end
+    return Result[I32, String].ok(agent.run_agent_interactive(backend, acfg))
+  end
+
   sampler = hlt.new_sampler_config(temp_val, top_k_val, top_p_val, 0.0, 1.05, 64, seed_val)
   sys_p = opt2(ap, "system", "s", "You are a concise, accurate coding assistant.")
   out_f = fs.stdout_file()
-  history = Array[Usize].new()
   if cmd == "chat" and ap.positionals.len < 2
     puts("hlinfer nemotron_h chat (#{spec}) — /reset or /quit")
     reader = io.BufReader.new(fs.stdin_file())
@@ -1892,8 +2333,7 @@ def run_nemotron_cli(cmd: String, spec: String, target: String, qmode: I32, thre
       if line == "/quit" or line == "/exit"
         break
       elsif line == "/reset"
-        st.reset()
-        history = Array[Usize].new()
+        ns.reset()
         first = true
         puts("[state reset]")
         next
@@ -1908,31 +2348,10 @@ def run_nemotron_cli(cmd: String, spec: String, target: String, qmode: I32, thre
       end
       first = false
       ids = tok.encode(prompt, false)
-      for id in ids
-        history.push(id)
-        _ = hlnh.nemotron_forward_token(nw, st, id)?
-      end
-      rng = hlsamp.RngState.new(sampler.seed)
-      sdec = hltok.StreamingDecoder.new(tok, true)
-      for _step in 0..max_tokens
-        nxt = hlsamp.sample_next_token(st.logits.ptr, nw.cfg.vocab_size, sampler, history, rng)
-        if is_nemotron_eos(nxt, tok, nw.cfg)
-          break
-        end
-        history.push(nxt)
-        piece = sdec.push_token(nxt)
-        if piece.len > 0
-          _ = out_f.write_str(piece)
-        end
-        if st.pos >= nw.cfg.max_seq
-          break
-        end
-        _ = hlnh.nemotron_forward_token(nw, st, nxt)?
-      end
-      tail = sdec.flush()
-      if tail.len > 0
-        _ = out_f.write_str(tail)
-      end
+      _ = nemotron_generate_stream_ex(ns, ids, max_tokens, sampler, Array[String].new(), false, fn(piece: String) -> Bool do
+        _ = out_f.write_str(piece)
+        true
+      end)?
       puts("")
     end
     return Result[I32, String].ok(0)
@@ -1942,36 +2361,21 @@ def run_nemotron_cli(cmd: String, spec: String, target: String, qmode: I32, thre
     prm.push(ap.positionals[pi])
   end
   ids = tok.encode(hlt.format_chat_prompt("nemotron_h", tok, sys_p, str.join(prm, " ")), false)
-  for id in ids
-    history.push(id)
-    _ = hlnh.nemotron_forward_token(nw, st, id)?
-  end
-  rng = hlsamp.RngState.new(sampler.seed)
-  sdec = hltok.StreamingDecoder.new(tok, true)
-  for _step in 0..max_tokens
-    nxt = hlsamp.sample_next_token(st.logits.ptr, nw.cfg.vocab_size, sampler, history, rng)
-    if is_nemotron_eos(nxt, tok, nw.cfg)
-      break
-    end
-    history.push(nxt)
-    piece = sdec.push_token(nxt)
-    if piece.len > 0
-      _ = out_f.write_str(piece)
-    end
-    if st.pos >= nw.cfg.max_seq
-      break
-    end
-    _ = hlnh.nemotron_forward_token(nw, st, nxt)?
-  end
-  tail = sdec.flush()
-  if tail.len > 0
-    _ = out_f.write_str(tail)
-  end
-  puts("")
+  rep = nemotron_generate_stream_ex(ns, ids, max_tokens, sampler, Array[String].new(), false, fn(piece: String) -> Bool do
+    _ = out_f.write_str(piece)
+    true
+  end)?
+  eputs("\n[#{rep.generated_tokens} tok · #{fmt_f2(rep.tok_per_sec)} tok/s · prefill #{fmt_f2(rep.prefill_ms)} ms]")
   Result[I32, String].ok(0)
 end
 
-def cli_run(cmd: String, start_idx: Usize, ap: args.ArgParser) -> Result[I32, String]
+def close_opt_hv_guard(g: hv_sandbox.HvClient?) -> Void
+  if g != nil
+    g.close()
+  end
+end
+
+def cli_run(cmd: String, start_idx: Usize, ap: args.ArgParser, allow_prompt: Bool = true) -> Result[I32, String]
   threads = (str.parse_i64(opt2(ap, "threads", "T", "")) ?? default_threads().to_i64).to_i32
   if cmd == "bench"
     rep = hlt.run_transformer_eval_suite(hlm.TransformerConfig.new(512, 1536, 8, 8, 4, 256, 4096), 8, 32, threads)
@@ -1981,23 +2385,32 @@ def cli_run(cmd: String, start_idx: Usize, ap: args.ArgParser) -> Result[I32, St
   if cmd == "search"
     return list_remote_hf_models(str.join(ap.positionals, " "), 25)
   end
+  no_color = ap.has_flag("no-color") or (env.get("NO_COLOR") != nil)
+  spec = ""
   if ap.positionals.len == 0
-    return Result[I32, String].err("usage: hlinfer [chat|run|serve|agent|pull|search] <model|dir> [prompt] [options]")
+    can_prompt = allow_prompt and (cmd == "chat" or ((cmd == "serve" or cmd == "agent") and c_isatty(0) != 0))
+    if !can_prompt
+      return Result[I32, String].err("usage: hlinfer [chat|run|serve|agent|pull|search] <model|dir> [prompt] [options]")
+    end
+    picked = select_model_interactive(no_color)?
+    if picked.len == 0
+      return Result[I32, String].ok(0)
+    end
+    spec = picked
+  else
+    spec = ap.positionals[0]
   end
-  spec = ap.positionals[0]
   if cmd == "pull"
     dir = pull_model(spec, ap.has_flag("force"))?
     puts("Ready: #{dir}")
     return Result[I32, String].ok(0)
   end
 
-  dev_mode = parse_device_mode(ap.get_opt_or("device", "cpu"))?
+  dev_mode = parse_device_mode(ap.get_opt_or("device", "auto"))?
   q_raw = opt2(ap, "quant", "q", "")
   qmode: I32 = quant_q4k_rep
   if q_raw.len > 0
     qmode = parse_quant_mode(q_raw)?
-  elsif dev_mode == device_gpu
-    qmode = quant_q4
   end
 
   is_agent_or_serve = (cmd == "serve" or cmd == "agent")
@@ -2015,6 +2428,25 @@ def cli_run(cmd: String, start_idx: Usize, ap: args.ArgParser) -> Result[I32, St
   max_tokens = (str.parse_u64(opt2(ap, "max-tokens", "n", default_max_tok_str)) ?? 512).to_usize
   max_ctx = (str.parse_u64(opt2(ap, "ctx", "c", default_ctx_str)) ?? 4096).to_usize
 
+  sandbox_mode = hv_sandbox.parse_sandbox_mode(ap.get_opt_or("sandbox", "none"))?
+  hv_guard: hv_sandbox.HvClient? = nil
+  if sandbox_mode == "hv"
+    if cmd == "serve"
+      gbin = hv_sandbox.ensure_server_hv_guard()?
+      hv_guard = hv_sandbox.spawn_hv_worker(gbin)?
+      eputs("HV Dual-Plane request guard active: #{gbin}")
+    elsif cmd == "agent"
+      g_cwd = ap.get_opt_or("cwd", env.cwd())
+      if g_cwd.len == 0
+        g_cwd = "."
+      end
+      gbin = hv_sandbox.ensure_agent_hv_guard(g_cwd)?
+      hv_guard = hv_sandbox.spawn_hv_worker(gbin)?
+      eputs("HV Dual-Plane workspace guard active: #{gbin}")
+    end
+  end
+  defer close_opt_hv_guard(hv_guard)
+
   # Route nemotron_h checkpoints to the hybrid Mamba-2 + MoE + NoPE runtime
   resolved_dir = spec
   if !fs.exists(resolved_dir)
@@ -2024,7 +2456,7 @@ def cli_run(cmd: String, start_idx: Usize, ap: args.ArgParser) -> Result[I32, St
     end
   end
   if detect_model_arch(resolved_dir) == "nemotron_h"
-    return run_nemotron_cli(cmd, spec, resolved_dir, qmode, threads, max_ctx, max_tokens, ap)
+    return run_nemotron_cli(cmd, spec, resolved_dir, qmode, threads, max_ctx, max_tokens, ap, hv_guard)
   end
 
   m = load_model(spec, qmode, threads, max_ctx, true, true)?
@@ -2042,7 +2474,6 @@ def cli_run(cmd: String, start_idx: Usize, ap: args.ArgParser) -> Result[I32, St
   top_p_val = c_strtod(ap.get_opt_or("top-p", "0.9").cstr, nil)
   seed_val = str.parse_u64(ap.get_opt_or("seed", "0")) ?? 0
   no_think = ap.has_flag("no-think")
-  no_color = ap.has_flag("no-color") or (env.get("NO_COLOR") != nil)
 
   if cmd == "serve"
     host = ap.get_opt_or("host", "127.0.0.1")
@@ -2059,7 +2490,7 @@ def cli_run(cmd: String, start_idx: Usize, ap: args.ArgParser) -> Result[I32, St
       alias_id = spec
     end
     backend = make_gen_backend(m, sess, threads, resolved_id, alias_id)
-    scfg = server.ServerConfig.new(host, port_u64.to_u16, api_key, temp_val, top_p_val, top_k_val, max_tokens, no_think, 0, false)
+    scfg = server.ServerConfig.new(host, port_u64.to_u16, api_key, temp_val, top_p_val, top_k_val, max_tokens, no_think, 0, false, hv_guard)
     return server.serve_http(backend, scfg)
   end
 
@@ -2077,7 +2508,7 @@ def cli_run(cmd: String, start_idx: Usize, ap: args.ArgParser) -> Result[I32, St
     sess = hlt.new_transformer_session(m.weights, threads)
     defer sess.free_mem()
     backend = make_gen_backend(m, sess, threads, resolve_hf_repo(spec), spec)
-    acfg = agent.AgentConfig.new(cwd, app_mode, max_steps, max_tokens, temp_val, top_p_val, top_k_val, seed_val, no_think, no_color, extra_sys, false)
+    acfg = agent.AgentConfig.new(cwd, app_mode, max_steps, max_tokens, temp_val, top_p_val, top_k_val, seed_val, no_think, no_color, extra_sys, false, hv_guard)
     if ap.positionals.len >= 2
       prm = Array[String].new()
       for pi in 1..ap.positionals.len
@@ -2109,13 +2540,17 @@ def cli_run(cmd: String, start_idx: Usize, ap: args.ArgParser) -> Result[I32, St
   Result[I32, String].ok(0)
 end
 
-def cli_main(argv: Array[String]) -> I32
+def cli_main(argv: Array[String], allow_prompt: Bool = true) -> I32
   if argv.len < 2 or argv[1] == "-h" or argv[1] == "--help" or argv[1] == "help"
     puts("hlinfer #{version} — Local LLM runner, OpenAI/Codex API server, and coding agent in H")
+    puts("Quick start (auto-selects GPU if available):")
+    puts("  hlinfer chat              Pick a model interactively and start chatting")
+    puts("  hlinfer agent             Pick a model and start the coding agent in this folder")
+    puts("  hlinfer serve             Pick a model and start the local API server")
     puts("Usage:")
-    puts("  hlinfer <chat|run> <model|dir> [prompt] [-q q4|q8|f32] [-n N] [-c N] [-t F] [-T N] [--device cpu|gpu|auto] [--no-think]")
-    puts("  hlinfer serve <model|dir> [--host 127.0.0.1] [--port 8080] [-c 8192] [-q q4|q8|f32] [-T N] [--api-key K] [--no-think]")
-    puts("  hlinfer agent <model|dir> [prompt] [--cwd DIR] [--approval ask|auto|read-only] [--max-steps 24] [-c 8192] [--no-think]")
+    puts("  hlinfer <chat|run> [model|dir] [prompt] [-q q4|q8|f32] [-n N] [-c N] [-t F] [-T N] [--device auto|gpu|cpu] [--no-think]")
+    puts("  hlinfer serve [model|dir] [--host 127.0.0.1] [--port 8080] [-c 8192] [-q q4|q8|f32] [-T N] [--device auto|gpu|cpu] [--api-key K] [--sandbox none|hv] [--no-think]")
+    puts("  hlinfer agent [model|dir] [prompt] [--cwd DIR] [--approval ask|auto|read-only] [--sandbox none|hv] [--device auto|gpu|cpu] [--max-steps 24] [-c 8192] [--no-think]")
     puts("  hlinfer list [--remote [query]] | search [query]")
     puts("  hlinfer <pull|aliases|rm|bench> [args...]")
     return 0
@@ -2185,7 +2620,7 @@ def cli_main(argv: Array[String]) -> I32
   for fl in ["no-think", "no-color", "force"]
     ap.register_flag(fl)
   end
-  for op in ["q", "quant", "n", "max-tokens", "c", "ctx", "t", "temp", "T", "threads", "s", "system", "top-p", "top-k", "seed", "host", "port", "api-key", "cwd", "approval", "max-steps", "device"]
+  for op in ["q", "quant", "n", "max-tokens", "c", "ctx", "t", "temp", "T", "threads", "s", "system", "top-p", "top-k", "seed", "host", "port", "api-key", "cwd", "approval", "max-steps", "device", "sandbox"]
     ap.register_opt(op)
   end
   ap.parse(argv, start_idx)
@@ -2194,7 +2629,7 @@ def cli_main(argv: Array[String]) -> I32
     eputs("hlinfer: unknown option '#{unk}'")
     return 1
   end
-  match cli_run(cmd, start_idx, ap)
+  match cli_run(cmd, start_idx, ap, allow_prompt)
   when .ok(rc)
     rc
   when .err(e)

@@ -4,6 +4,10 @@
 import "std/fs" as fs
 import "std/path" as path
 import "std/test" as test
+import "hltensor" as hlt
+import "hltensor/model" as hlm
+import "hltensor/nemotron" as hlnh
+import "hltensor/quant" as hlq
 import "../src/hlinfer" as infer
 
 def test_preflight_supported_and_rejected() -> Void
@@ -65,4 +69,133 @@ end
 
 def test_url_encode_query() -> Void
   test.assert(infer.url_encode_query("qwen 3:coder") == "qwen+3%3Acoder", "url encode query")
+end
+
+def nh_const_lin(rows: Usize, cols: Usize, val: F32) -> hlm.LinearStorage
+  sl = Heap.alloc_slice[F32](rows * cols)
+  for i in 0..sl.len
+    sl[i] = val
+  end
+  hlm.LinearStorage.new(sl, Heap.alloc_slice[U8](0), rows, cols, hlq.gemv_mode_f32)
+end
+
+def nh_const_f32(n: Usize, val: F32) -> Slice[F32]
+  sl = Heap.alloc_slice[F32](n)
+  for i in 0..n
+    sl[i] = val
+  end
+  sl
+end
+
+def build_tiny_nemotron_weights() -> hlnh.NemotronWeights
+  cfg = hlnh.NemotronConfig.new(
+    4, 3, 8, 16, 0.00001, "ME*",
+    2, 1, 2,
+    2, 2, 2, 1, 2,
+    2, 1, 4, 4, 1.0, true,
+    false, -1, Array[Usize].new()
+  )
+  layers = Array[hlnh.NemotronLayerWeights].new()
+  lm = hlnh.NemotronLayerWeights.new(hlnh.nh_layer_mamba)
+  lm.norm = nh_const_f32(4, 1.0.to_f32)
+  lm.in_proj = nh_const_lin(14, 4, 0.1.to_f32)
+  lm.out_proj = nh_const_lin(4, 4, 0.1.to_f32)
+  lm.conv_w = nh_const_f32(16, 0.25.to_f32)
+  lm.a_log = nh_const_f32(2, 0.0.to_f32)
+  lm.d_skip = nh_const_f32(2, 0.5.to_f32)
+  lm.dt_bias = nh_const_f32(2, 0.0.to_f32)
+  lm.mamba_norm = nh_const_f32(4, 1.0.to_f32)
+  layers.push(lm)
+
+  le = hlnh.NemotronLayerWeights.new(hlnh.nh_layer_moe)
+  le.norm = nh_const_f32(4, 1.0.to_f32)
+  le.gate = nh_const_lin(2, 4, 0.1.to_f32)
+  le.shared_up = nh_const_lin(4, 4, 0.1.to_f32)
+  le.shared_down = nh_const_lin(4, 4, 0.1.to_f32)
+  for _ei in 0..2
+    le.experts.push(hlnh.NemotronExpertWeights.new(nh_const_lin(4, 4, 0.2.to_f32), nh_const_lin(4, 4, 0.1.to_f32)))
+  end
+  layers.push(le)
+
+  la = hlnh.NemotronLayerWeights.new(hlnh.nh_layer_attn)
+  la.norm = nh_const_f32(4, 1.0.to_f32)
+  la.wq = nh_const_lin(4, 4, 0.1.to_f32)
+  la.wk = nh_const_lin(2, 4, 0.1.to_f32)
+  la.wv = nh_const_lin(2, 4, 0.1.to_f32)
+  la.wo = nh_const_lin(4, 4, 0.1.to_f32)
+  layers.push(la)
+
+  embed = nh_const_f32(32, 0.25.to_f32)
+  out_norm = nh_const_f32(4, 1.0.to_f32)
+  lm_head = nh_const_lin(8, 4, 0.1.to_f32)
+  hlnh.NemotronWeights.new(cfg, embed, layers, out_norm, lm_head, hlq.gemv_mode_f32, 0)
+end
+
+def test_nemotron_session_prefix_reuse_and_reset() -> Void
+  tok_json = "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0,\"b\":1,\"c\":2,\"d\":3,\"e\":4,\"f\":5,\"g\":6,\"<|end|>\":7},\"merges\":[]},\"added_tokens\":[{\"id\":7,\"content\":\"<|end|>\",\"special\":true}]}"
+  tok = match hlt.parse_tokenizer_json_str(tok_json)
+  when .ok(t)
+    t
+  when .err(e)
+    test.fail("tok parse failed: #{e}")
+    return
+  end
+  nw = build_tiny_nemotron_weights()
+  defer nw.free_mem()
+  ns = infer.NemotronSession.new(nw, hlnh.NemotronState.new(nw.cfg, 1), tok)
+  defer ns.free_mem()
+  sampler = hlt.new_sampler_config(0.0, 4, 1.0, 0.0, 1.0, 16, 42)
+  stops = Array[String].new()
+
+  # First turn prefills from scratch (max_new_tokens=0 so history stays exactly [1, 2])
+  r1 = match infer.nemotron_generate_stream_ex(ns, [1, 2], 0, sampler, stops, true, fn(_s: String) -> Bool do true end)
+  when .ok(r)
+    r
+  when .err(e)
+    test.fail("r1 failed: #{e}")
+    return
+  end
+  test.assert(r1.cached_tokens == 0, "r1 cached 0")
+  test.assert(r1.prefill_tokens == 2, "r1 prefill 2")
+
+  # Second turn strictly extending history reuses Mamba-2 + attention state
+  r2 = match infer.nemotron_generate_stream_ex(ns, [1, 2, 3], 1, sampler, stops, true, fn(_s: String) -> Bool do true end)
+  when .ok(r)
+    r
+  when .err(e)
+    test.fail("r2 failed: #{e}")
+    return
+  end
+  test.assert(r2.cached_tokens == 2, "r2 reused 2 prefix tokens")
+  test.assert(r2.prefill_tokens == 1, "r2 prefilled 1 suffix token")
+
+  # Divergent prompt resets cleanly and matches fresh session output
+  r3 = match infer.nemotron_generate_stream_ex(ns, [4, 5], 2, sampler, stops, true, fn(_s: String) -> Bool do true end)
+  when .ok(r)
+    r
+  when .err(e)
+    test.fail("r3 failed: #{e}")
+    return
+  end
+  test.assert(r3.cached_tokens == 0, "r3 divergent reset cached 0")
+  test.assert(r3.prefill_tokens == 2, "r3 divergent prefill 2")
+
+  ns_fresh = infer.NemotronSession.new(nw, hlnh.NemotronState.new(nw.cfg, 1), tok)
+  defer ns_fresh.free_mem()
+  rf = match infer.nemotron_generate_stream_ex(ns_fresh, [4, 5], 2, sampler, stops, false, fn(_s: String) -> Bool do true end)
+  when .ok(r)
+    r
+  when .err(e)
+    test.fail("rf failed: #{e}")
+    return
+  end
+  test.assert(r3.token_ids.len == rf.token_ids.len, "divergent reset len parity")
+  if r3.token_ids.len > 0
+    test.assert(r3.token_ids[0] == rf.token_ids[0], "divergent reset tok[0] parity")
+  end
+
+  # Verify GenBackend wrapper instantiates cleanly for serve/agent
+  be = infer.make_nemotron_gen_backend(ns, "nvidia/Nemotron-Labs-Cascade-3-30B-A3B", "nemotron-cascade:30b")
+  test.assert(be.arch_name == "nemotron_h", "backend arch name")
+  test.assert(be.max_ctx == 16, "backend max_ctx")
 end

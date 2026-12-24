@@ -1,0 +1,110 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+
+import "std/fs" as fs
+import "std/json" as json
+import "std/path" as path
+import "std/process" as process
+import "std/str" as str
+import "std/test" as test
+import "../src/hv_sandbox" as hv
+import "../src/tools" as tools
+
+def make_high_entropy_string() -> String
+  buf = Array[U8].new()
+  i: Usize = 0
+  while i < 256
+    buf.push(((i * 73 + 41) & 0xFF).to_u8)
+    i += 1
+  end
+  buf.as_slice.to_string
+end
+
+def test_hv_sandbox_mode_parsing() -> Void
+  test.assert(match hv.parse_sandbox_mode("none") when .ok(s) s == "none" when .err(_) false end, "parse none")
+  test.assert(match hv.parse_sandbox_mode("hv") when .ok(s) s == "hv" when .err(_) false end, "parse hv")
+  test.assert(match hv.parse_sandbox_mode("vigil") when .ok(s) s == "hv" when .err(_) false end, "parse vigil")
+  test.assert(match hv.parse_sandbox_mode("bogus") when .ok(_) false when .err(_) true end, "reject bogus")
+end
+
+def test_hv_agent_and_server_guards_e2e() -> Void
+  if process.look_path("hvc") == nil
+    return
+  end
+  ws_dir = "/tmp/hlinfer_hv_e2e_ws"
+  esc_file = "/tmp/hlinfer_hv_e2e_escape.txt"
+  _ = fs.remove_all(ws_dir)
+  _ = fs.remove(esc_file)
+  test.assert(fs.mkdir_all(ws_dir), "mkdir ws")
+  test.assert(fs.write_file(esc_file, "SECRET"), "write escape sentinel")
+  defer fs.remove_all(ws_dir)
+  defer fs.remove(esc_file)
+
+  gbin = match hv.ensure_agent_hv_guard(ws_dir, true)
+  when .ok(p)
+    p
+  when .err(e)
+    test.fail("ensure_agent_hv_guard failed: #{e}")
+    return
+  end
+  cli = match hv.spawn_hv_worker(gbin)
+  when .ok(c)
+    c
+  when .err(e)
+    test.fail("spawn agent guard failed: #{e}")
+    return
+  end
+  defer cli.close()
+
+  ws = tools.ToolWorkspace.new(ws_dir, tools.approval_auto(), false, 16384, cli)
+
+  # Legitimate write/read/edit through HV Dual-Plane Target + Broker CoW
+  w_args = json.j_obj([
+    json.JsonField.new("path", json.j_str("note.txt")),
+    json.JsonField.new("content", json.j_str("hello hv world\n"))
+  ])
+  wr = tools.tool_write_file(ws, w_args)
+  test.assert(wr.ok, "hv write_file ok: #{wr.output}")
+
+  r_args = json.j_obj([json.JsonField.new("path", json.j_str("note.txt"))])
+  rr = tools.tool_read_file(ws, r_args)
+  test.assert(rr.ok and str.contains(rr.output, "hello hv world"), "hv read_file ok: #{rr.output}")
+
+  e_args = json.j_obj([
+    json.JsonField.new("path", json.j_str("note.txt")),
+    json.JsonField.new("old_text", json.j_str("world")),
+    json.JsonField.new("new_text", json.j_str("sandbox"))
+  ])
+  er = tools.tool_edit_file(ws, e_args)
+  test.assert(er.ok, "hv edit_file ok: #{er.output}")
+  test.assert((fs.read_file(path.join(ws_dir, "note.txt")) ?? "") == "hello hv sandbox\n", "edited content committed")
+
+  # Path traversal blocked directly by HV Broker openat2(RESOLVE_BENEATH)
+  esc_res = cli.fs_read("#{ws_dir}/../hlinfer_hv_e2e_escape.txt")
+  test.assert(match esc_res when .ok(_) false when .err(_) true end, "hv blocked path traversal")
+
+  # High-entropy ransomware overwrite revoked by HlinferAgentWarden
+  ransom_res = cli.fs_write("#{ws_dir}/note.txt", make_high_entropy_string())
+  test.assert(match ransom_res when .ok(_) false when .err(_) true end, "hv revoked high-entropy overwrite")
+  test.assert((fs.read_file(path.join(ws_dir, "note.txt")) ?? "") == "hello hv sandbox\n", "original file preserved after revoke")
+
+  # Zero-capability server request screener
+  sbin = match hv.ensure_server_hv_guard(true)
+  when .ok(p)
+    p
+  when .err(e)
+    test.fail("ensure_server_hv_guard failed: #{e}")
+    return
+  end
+  scli = match hv.spawn_hv_worker(sbin)
+  when .ok(c)
+    c
+  when .err(e)
+    test.fail("spawn server guard failed: #{e}")
+    return
+  end
+  defer scli.close()
+  test.assert(match scli.check_http_request("{\"model\":\"qwen3\"}") when .ok(_) true when .err(_) false end, "clean request allowed")
+  bad_arr = [123.to_u8, 0.to_u8, 125.to_u8]
+  test.assert(match scli.check_http_request(bad_arr.as_slice.to_string) when .ok(_) false when .err(_) true end, "nul byte request rejected")
+end

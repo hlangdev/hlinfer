@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- Added interactive model selector for `hlinfer chat` (and TTY `hlinfer agent` / `hlinfer serve` when called without a model), defaulting `--device` to `auto` so Vulkan GPU is used automatically when available, labeling complete cached models `[ready]` and interrupted downloads `[resume]`, and showing the real model name and active device in the chat banner.
+- Added Vulkan GPU upload support for native `q4_k_rep` and `q8_k_rep` weights (`upload_linear_to_gpu`, `try_attach_gpu`) so `--device gpu` runs directly on the default `.hlmap` cache without falling back to `q4_0`.
+- Added short coding alias `coder` (`Qwen/Qwen2.5-Coder-7B-Instruct`) and updated CLI usage output to show `--device cpu|gpu|auto` on `serve`/`agent` and a quick-start coding command.
+- Optional HV ("H Vigil") Dual-Plane sandbox mode (`--sandbox hv`) for `hlinfer agent` and `hlinfer serve` (`src/hv_sandbox.hln`, `src/tools.hln`, `src/agent.hln`, `src/server.hln`, `src/hlinfer.hln`): pure-H `HVHM` pipe-IPC host client (zero `hv_os.o` link dependency, spawned before inference threads), workspace-scoped `agent_guard.hlv` compiled via `hvc build --attest` routing `read_file`/`write_file`/`edit_file` through `with_intent(mode: EffectMode.staged)` + `RESOLVE_BENEATH` + `HlinferAgentWarden` (`entropy_spike -> Action.revoke`, `ipc_burst`, `intent_violation`), zero-capability `server_guard.hlv` screening POST HTTP request bodies, and live E2E kernel-sandbox tests in `tests/hv_sandbox_test.hln`.
+- Wired `nemotron_h` into `hlinfer serve` (OpenAI/Codex HTTP/SSE API) and `hlinfer agent` (interactive and one-shot workspace coding agent) via `NemotronSession`, `nemotron_generate_stream_ex` (exact strict-prefix Mamba-2/KV state reuse with clean reset on divergence), and `make_nemotron_gen_backend` in `src/hlinfer.hln`, with regression tests in `tests/preflight_test.hln`.
+
 ## 0.2.0
 
 ### Added

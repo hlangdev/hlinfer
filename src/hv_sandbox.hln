@@ -1,0 +1,577 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+# Optional pure-H host client for HV ("H Vigil") Dual-Plane guard workers.
+# Speaks the 16-byte HVHM framed pipe protocol (HV_HOST_RX_FD / HV_HOST_TX_FD)
+# without linking hv_os.o or calling fork() inside multi-threaded inference.
+
+import "std/env" as env
+import "std/fs" as fs
+import "std/hash/crc32" as crc32
+import "std/path" as path
+import "std/process" as process
+import "std/result" as result
+import "std/str" as str
+
+const hv_msg_magic: U32 = 0x4856484D
+const hv_msg_max_bytes: Usize = 65536
+const hv_msg_fs_read: U32 = 1
+const hv_msg_fs_write: U32 = 2
+const hv_msg_check_req: U32 = 3
+const hv_msg_ping: U32 = 4
+const hv_msg_shutdown: U32 = 9
+const hv_resp_ok: U32 = 100
+const hv_resp_err: U32 = 101
+
+@[cfg(not(windows))]
+extern "C" def c_pipe(fds: Ptr[I32]) -> I32 = "pipe"
+@[cfg(not(windows))]
+extern "C" def c_read(fd: I32, buf: Ptr[U8], count: Usize) -> Isize = "read"
+@[cfg(not(windows))]
+extern "C" def c_write(fd: I32, buf: Ptr[U8], count: Usize) -> Isize = "write"
+@[cfg(not(windows))]
+extern "C" def c_close(fd: I32) -> I32 = "close"
+@[cfg(not(windows))]
+extern "C" def c_fcntl(fd: I32, cmd: I32, arg: I32) -> I32 = "fcntl"
+@[cfg(not(windows))]
+extern "C" def c_fork() -> I32 = "fork"
+@[cfg(not(windows))]
+extern "C" def c_execv(p: Ptr[U8], argv: Ptr[Ptr[U8]]) -> I32 = "execv"
+@[cfg(not(windows))]
+extern "C" def c_setenv(name: Ptr[U8], val: Ptr[U8], overwrite: I32) -> I32 = "setenv"
+@[cfg(not(windows))]
+extern "C" def c_waitpid(pid: I32, status: Ptr[I32], opts: I32) -> I32 = "waitpid"
+@[cfg(not(windows))]
+extern "C" def c_exit(code: I32) -> Void = "_exit"
+
+def str_bytes(s: String) -> Slice[U8]
+  s.slice(0, s.len)
+end
+
+def write_u32_le(buf: Ptr[U8], off: Usize, v: U32) -> Void
+  buf[off] = (v & 0xFF).to_u8
+  buf[off + 1] = ((v >> 8) & 0xFF).to_u8
+  buf[off + 2] = ((v >> 16) & 0xFF).to_u8
+  buf[off + 3] = ((v >> 24) & 0xFF).to_u8
+end
+
+def read_u32_le(buf: Ptr[U8], off: Usize) -> U32
+  buf[off].to_u32 | (buf[off + 1].to_u32 << 8) | (buf[off + 2].to_u32 << 16) | (buf[off + 3].to_u32 << 24)
+end
+
+@[cfg(not(windows))]
+def fd_write_all(fd: I32, ptr: Ptr[U8], n: Usize) -> Bool
+  off: Usize = 0
+  while off < n
+    w = c_write(fd, &ptr[off], n - off)
+    if w <= 0
+      return false
+    end
+    off += w.to_usize
+  end
+  true
+end
+
+@[cfg(not(windows))]
+def fd_read_all(fd: I32, ptr: Ptr[U8], n: Usize) -> Bool
+  off: Usize = 0
+  while off < n
+    r = c_read(fd, &ptr[off], n - off)
+    if r <= 0
+      return false
+    end
+    off += r.to_usize
+  end
+  true
+end
+
+struct HvFrame
+  msg_type: U32
+  data: Array[U8]
+end
+
+class HvClient
+  pid: I32
+  tx_fd: I32
+  rx_fd: I32
+  worker_path: String
+  active: Bool
+
+  def initialize(@pid: I32, @tx_fd: I32, @rx_fd: I32, @worker_path: String)
+    @active = true
+  end
+
+  def call(msg_type: U32, payload: Slice[U8]) -> Result[HvFrame, String]
+    if !@active
+      return Result[HvFrame, String].err("HV guard is not active")
+    end
+    if payload.len > hv_msg_max_bytes
+      return Result[HvFrame, String].err("HV IPC payload exceeds #{hv_msg_max_bytes} bytes")
+    end
+    hdr = StaticArray[U8, 16].zero()
+    write_u32_le(&hdr[0], 0, hv_msg_magic)
+    write_u32_le(&hdr[0], 4, msg_type)
+    write_u32_le(&hdr[0], 8, payload.len.to_u32)
+    write_u32_le(&hdr[0], 12, 0)
+    if !fd_write_all(@tx_fd, &hdr[0], 16)
+      return Result[HvFrame, String].err("failed writing HV IPC header")
+    end
+    if payload.len > 0 and !fd_write_all(@tx_fd, payload.ptr, payload.len)
+      return Result[HvFrame, String].err("failed writing HV IPC payload")
+    end
+    rhdr = StaticArray[U8, 16].zero()
+    if !fd_read_all(@rx_fd, &rhdr[0], 16)
+      return Result[HvFrame, String].err("failed reading HV IPC response header (worker terminated?)")
+    end
+    magic = read_u32_le(&rhdr[0], 0)
+    rmtype = read_u32_le(&rhdr[0], 4)
+    rlen = read_u32_le(&rhdr[0], 8).to_usize
+    if magic != hv_msg_magic or rlen > hv_msg_max_bytes
+      return Result[HvFrame, String].err("invalid HV IPC response framing")
+    end
+    out = Array[U8].new()
+    if rlen > 0
+      rbuf = Heap.alloc_slice[U8](rlen)
+      defer Heap.free_slice(rbuf)
+      if !fd_read_all(@rx_fd, rbuf.ptr, rlen)
+        return Result[HvFrame, String].err("truncated HV IPC response payload")
+      end
+      i: Usize = 0
+      while i < rlen
+        out.push(rbuf[i])
+        i += 1
+      end
+    end
+    Result[HvFrame, String].ok(HvFrame.new(rmtype, out))
+  end
+
+  def ping() -> Result[String, String]
+    empty = Array[U8].new()
+    fr = self.call(hv_msg_ping, empty.as_slice)?
+    if fr.msg_type != hv_resp_ok
+      return Result[String, String].err("HV guard ping rejected: #{fr.data.as_slice.to_string}")
+    end
+    Result[String, String].ok(fr.data.as_slice.to_string)
+  end
+
+  def fs_read(abs_path: String) -> Result[String, String]
+    fr = self.call(hv_msg_fs_read, str_bytes(abs_path))?
+    txt = fr.data.as_slice.to_string
+    if fr.msg_type != hv_resp_ok
+      return Result[String, String].err("HV fs_read denied: #{txt}")
+    end
+    Result[String, String].ok(txt)
+  end
+
+  def fs_write(abs_path: String, content: String) -> Result[Bool, String]
+    if abs_path.len + 1 + content.len > hv_msg_max_bytes
+      return Result[Bool, String].err("HV sandbox single-frame write limit is #{hv_msg_max_bytes} bytes")
+    end
+    buf = Array[U8].new()
+    pb = str_bytes(abs_path)
+    for i in 0..pb.len
+      buf.push(pb[i])
+    end
+    buf.push(0)
+    cb = str_bytes(content)
+    for i in 0..cb.len
+      buf.push(cb[i])
+    end
+    fr = self.call(hv_msg_fs_write, buf.as_slice)?
+    if fr.msg_type != hv_resp_ok
+      return Result[Bool, String].err("HV fs_write denied: #{fr.data.as_slice.to_string}")
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def check_http_request(body: String) -> Result[Bool, String]
+    if body.len == 0
+      return Result[Bool, String].ok(true)
+    end
+    # Screen in <= 60 KiB frames so large contexts work seamlessly.
+    raw = str_bytes(body)
+    chunk: Usize = 61440
+    off: Usize = 0
+    while off < raw.len
+      end_i = off + chunk
+      if end_i > raw.len
+        end_i = raw.len
+      end
+      fr = self.call(hv_msg_check_req, raw.slice(off, end_i))?
+      if fr.msg_type != hv_resp_ok
+        return Result[Bool, String].err("HV request policy rejected: #{fr.data.as_slice.to_string}")
+      end
+      off = end_i
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  mut def close() -> Void
+    if !@active
+      return
+    end
+    empty = Array[U8].new()
+    _ = self.call(hv_msg_shutdown, empty.as_slice)
+    @active = false
+    if @tx_fd >= 0
+      _ = c_close(@tx_fd)
+      @tx_fd = -1
+    end
+    if @rx_fd >= 0
+      _ = c_close(@rx_fd)
+      @rx_fd = -1
+    end
+    if @pid > 0
+      st: I32 = 0
+      _ = c_waitpid(@pid, &st, 0)
+      @pid = -1
+    end
+  end
+end
+
+@[cfg(not(windows))]
+def spawn_hv_worker(worker_path: String) -> Result[HvClient, String]
+  if !fs.exists(worker_path)
+    return Result[HvClient, String].err("HV guard binary not found: '#{worker_path}'")
+  end
+  h2w = StaticArray[I32, 2].zero()
+  w2h = StaticArray[I32, 2].zero()
+  if c_pipe(&h2w[0]) != 0
+    return Result[HvClient, String].err("pipe(h2w) failed")
+  end
+  if c_pipe(&w2h[0]) != 0
+    _ = c_close(h2w[0])
+    _ = c_close(h2w[1])
+    return Result[HvClient, String].err("pipe(w2h) failed")
+  end
+  # F_SETFD=2, FD_CLOEXEC=1 on parent-side descriptors
+  _ = c_fcntl(h2w[1], 2, 1)
+  _ = c_fcntl(w2h[0], 2, 1)
+  rx_s = "#{h2w[0]}"
+  tx_s = "#{w2h[1]}"
+  pid = c_fork()
+  if pid < 0
+    _ = c_close(h2w[0])
+    _ = c_close(h2w[1])
+    _ = c_close(w2h[0])
+    _ = c_close(w2h[1])
+    return Result[HvClient, String].err("fork() failed for HV guard")
+  end
+  if pid == 0
+    _ = c_close(h2w[1])
+    _ = c_close(w2h[0])
+    _ = c_setenv("HV_HOST_RX_FD".cstr, rx_s.cstr, 1)
+    _ = c_setenv("HV_HOST_TX_FD".cstr, tx_s.cstr, 1)
+    argv = StaticArray[Ptr[U8]?, 2].zero()
+    argv[0] = worker_path.cstr
+    argv[1] = nil
+    _ = c_execv(worker_path.cstr, bitcast[Ptr[Ptr[U8]]](&argv[0]))
+    c_exit(127)
+  end
+  _ = c_close(h2w[0])
+  _ = c_close(w2h[1])
+  cli = HvClient.new(pid, h2w[1], w2h[0], worker_path)
+  _ = cli.ping()?
+  Result[HvClient, String].ok(cli)
+end
+
+def hv_escape_str(s: String) -> String
+  out = Array[U8].new()
+  for i in 0..s.len
+    b = s[i]
+    if b == '\\' or b == '"'
+      out.push('\\')
+    end
+    out.push(b)
+  end
+  out.as_slice.to_string
+end
+
+def ensure_trailing_slash(p: String) -> String
+  if p.len == 0
+    return "/"
+  end
+  if p[p.len - 1] == '/'
+    return p
+  end
+  "#{p}/"
+end
+
+def hv_cache_dir() -> String
+  h = env.get("HLINFER_HOME")
+  if h != nil and h.len > 0
+    return path.join(h, "hv-guards")
+  end
+  xdg = env.get("XDG_CACHE_HOME")
+  if xdg != nil and xdg.len > 0
+    return path.join(path.join(xdg, "hlinfer"), "hv-guards")
+  end
+  path.join(path.join(path.join(env.home_dir() ?? ".", ".cache"), "hlinfer"), "hv-guards")
+end
+
+def render_agent_guard_hlv(ws_prefix: String) -> String
+  esc = hv_escape_str(ensure_trailing_slash(ws_prefix))
+  str.join([
+    "# Generated by hlinfer — workspace-scoped HV Dual-Plane agent guard.",
+    "import \"std/hv\" as hv",
+    "",
+    "meta HlinferAgentWarden",
+    "  on Event.ipc_burst(jitter_ms, rate_hz) do |ev|",
+    "    if ev.jitter_ms < 0.01 and ev.rate_hz > 100000",
+    "      return Action.throttle(ms: 25)",
+    "    end",
+    "    Action.allow",
+    "  end",
+    "",
+    "  on Event.entropy_spike(cid, delta) do |ev|",
+    "    return Action.revoke(ev.cid, reason: \"Blocked high-entropy workspace overwrite\")",
+    "  end",
+    "",
+    "  on Event.intent_violation(cid, intent_id, dca_state) do |ev|",
+    "    return Action.abort(\"HV intent violation in hlinfer agent guard\")",
+    "  end",
+    "end",
+    "",
+    "def sbytes(s: String) -> Slice[U8]",
+    "  brk.hv_os_make_slice_u8(s.cstr, s.len)",
+    "end",
+    "",
+    "def send_err(code: U16) -> Void",
+    "  msg = \"hv_err\"",
+    "  if code == HvErr.path_escape.to_u16",
+    "    msg = \"path_escape\"",
+    "  elsif code == HvErr.revoked.to_u16",
+    "    msg = \"revoked\"",
+    "  elsif code == HvErr.intent_violation.to_u16",
+    "    msg = \"intent_violation\"",
+    "  elsif code == HvErr.invalid_argument.to_u16",
+    "    msg = \"invalid_argument\"",
+    "  elsif code == HvErr.io_error.to_u16",
+    "    msg = \"io_error\"",
+    "  end",
+    "  _ = hv.host_send(101, sbytes(msg))",
+    "end",
+    "",
+    "def handle_read(p: String) -> Void",
+    "  res: Result[String, HvErr] = Result[String, HvErr].err(HvErr.io_error)",
+    "  with_intent(",
+    "    label: \"hlinfer_agent_read\",",
+    "    caps: [Cap.fs_read],",
+    "    mode: EffectMode.staged,",
+    "    path_prefix: \"#{esc}\",",
+    "    max_ops: 2,",
+    "    auth: CausalAuth.delegated",
+    "  ) do |ctx|",
+    "    res = Fs.read(ctx, p)",
+    "  end",
+    "  match res",
+    "  when .ok(txt)",
+    "    _ = hv.host_send(100, sbytes(txt))",
+    "  when .err(e)",
+    "    send_err(e.to_u16)",
+    "  end",
+    "end",
+    "",
+    "def do_write(p: String, body: String) -> Result[Unit, HvErr]",
+    "  with_intent(",
+    "    label: \"hlinfer_agent_write\",",
+    "    caps: [Cap.fs_write],",
+    "    mode: EffectMode.staged,",
+    "    path_prefix: \"#{esc}\",",
+    "    max_ops: 2,",
+    "    max_entropy_delta: 3.5,",
+    "    auth: CausalAuth.delegated",
+    "  ) do |ctx|",
+    "    Fs.write(ctx, p, body)?",
+    "    commit_intent(ctx)?",
+    "  end",
+    "  Result[Unit, HvErr].ok(Unit.zero())",
+    "end",
+    "",
+    "def handle_write(p: String, body: String) -> Void",
+    "  match do_write(p, body)",
+    "  when .ok(_)",
+    "    _ = hv.host_send(100, sbytes(\"OK\"))",
+    "  when .err(e)",
+    "    send_err(e.to_u16)",
+    "  end",
+    "end",
+    "",
+    "def main() -> I32",
+    "  if brk.hv_os_probe_ambient_open(\"/etc/passwd\") == 0",
+    "    return 60",
+    "  end",
+    "  if brk.hv_os_probe_ambient_socket() == 0",
+    "    return 61",
+    "  end",
+    "  mtype: U32 = 0",
+    "  while true",
+    "    rr = hv.host_recv(&mtype)",
+    "    match rr",
+    "    when .err(_)",
+    "      return 0",
+    "    when .ok(data)",
+    "      if mtype == 9",
+    "        _ = hv.host_send(100, sbytes(\"BYE\"))",
+    "        return 0",
+    "      elsif mtype == 4",
+    "        _ = hv.host_send(100, sbytes(\"HV_AGENT_OK\"))",
+    "      elsif mtype == 1",
+    "        handle_read(data.as_slice.to_string)",
+    "      elsif mtype == 2",
+    "        nul: I64 = -1",
+    "        i: Usize = 0",
+    "        while i < data.len",
+    "          if data[i] == 0",
+    "            nul = i.to_i64",
+    "            break",
+    "          end",
+    "          i += 1",
+    "        end",
+    "        if nul <= 0",
+    "          send_err(HvErr.invalid_argument.to_u16)",
+    "        else",
+    "          p = data.as_slice.slice(0, nul.to_usize).to_string",
+    "          body = data.as_slice.slice(nul.to_usize + 1, data.len).to_string",
+    "          handle_write(p, body)",
+    "        end",
+    "      else",
+    "        send_err(HvErr.invalid_argument.to_u16)",
+    "      end",
+    "    end",
+    "  end",
+    "  0",
+    "end"
+  ], "\n")
+end
+
+def render_server_guard_hlv() -> String
+  str.join([
+    "# Generated by hlinfer — zero-capability HV Dual-Plane HTTP request screener.",
+    "import \"std/hv\" as hv",
+    "",
+    "meta HlinferServerWarden",
+    "  on Event.ipc_burst(jitter_ms, rate_hz) do |ev|",
+    "    if ev.jitter_ms < 0.01 and ev.rate_hz > 100000",
+    "      return Action.throttle(ms: 25)",
+    "    end",
+    "    Action.allow",
+    "  end",
+    "",
+    "  on Event.intent_violation(cid, intent_id, dca_state) do |ev|",
+    "    return Action.abort(\"HV intent violation in hlinfer server guard\")",
+    "  end",
+    "end",
+    "",
+    "def sbytes(s: String) -> Slice[U8]",
+    "  brk.hv_os_make_slice_u8(s.cstr, s.len)",
+    "end",
+    "",
+    "def main() -> I32",
+    "  if brk.hv_os_probe_ambient_open(\"/etc/passwd\") == 0",
+    "    return 60",
+    "  end",
+    "  if brk.hv_os_probe_ambient_socket() == 0",
+    "    return 61",
+    "  end",
+    "  mtype: U32 = 0",
+    "  while true",
+    "    rr = hv.host_recv(&mtype)",
+    "    match rr",
+    "    when .err(_)",
+    "      return 0",
+    "    when .ok(data)",
+    "      if mtype == 9",
+    "        _ = hv.host_send(100, sbytes(\"BYE\"))",
+    "        return 0",
+    "      elsif mtype == 4",
+    "        _ = hv.host_send(100, sbytes(\"HV_SERVER_OK\"))",
+    "      elsif mtype == 3",
+    "        bad = false",
+    "        i: Usize = 0",
+    "        while i < data.len",
+    "          if data[i] == 0",
+    "            bad = true",
+    "            break",
+    "          end",
+    "          i += 1",
+    "        end",
+    "        if bad",
+    "          _ = hv.host_send(101, sbytes(\"nul_byte_in_request\"))",
+    "        else",
+    "          _ = hv.host_send(100, sbytes(\"OK\"))",
+    "        end",
+    "      else",
+    "        _ = hv.host_send(101, sbytes(\"unknown_op\"))",
+    "      end",
+    "    end",
+    "  end",
+    "  0",
+    "end"
+  ], "\n")
+end
+
+def compile_hv_guard(src_path: String, bin_path: String) -> Result[String, String]
+  hvc_bin = process.look_path("hvc")
+  if hvc_bin == nil
+    return Result[String, String].err("'hvc' compiler not found in PATH (required for --sandbox hv)")
+  end
+  po = process.capture(hvc_bin, ["build", "--attest", src_path, "-o", bin_path])?
+  if po.status != 0
+    return Result[String, String].err("hvc build failed (exit #{po.status}): #{po.stderr}#{po.stdout}")
+  end
+  Result[String, String].ok(bin_path)
+end
+
+def ensure_agent_hv_guard(ws_root: String, force_rebuild: Bool = false) -> Result[String, String]
+  canon = match fs.realpath(ws_root)
+  when .ok(rp)
+    rp
+  when .err(_)
+    ws_root
+  end
+  pref = ensure_trailing_slash(canon)
+  dir = hv_cache_dir()
+  if !fs.mkdir_all(dir)
+    return Result[String, String].err("cannot create HV guard cache dir '#{dir}'")
+  end
+  h = crc32.checksum(str_bytes(pref))
+  src_p = path.join(dir, "agent_#{h}.hlv")
+  bin_p = path.join(dir, "agent_#{h}")
+  want = render_agent_guard_hlv(pref)
+  cur = fs.read_file(src_p)
+  if !force_rebuild and fs.exists(bin_p) and cur != nil and cur == want
+    return Result[String, String].ok(bin_p)
+  end
+  if !fs.write_file(src_p, want)
+    return Result[String, String].err("cannot write '#{src_p}'")
+  end
+  compile_hv_guard(src_p, bin_p)
+end
+
+def ensure_server_hv_guard(force_rebuild: Bool = false) -> Result[String, String]
+  dir = hv_cache_dir()
+  if !fs.mkdir_all(dir)
+    return Result[String, String].err("cannot create HV guard cache dir '#{dir}'")
+  end
+  src_p = path.join(dir, "server_guard.hlv")
+  bin_p = path.join(dir, "server_guard")
+  want = render_server_guard_hlv()
+  cur = fs.read_file(src_p)
+  if !force_rebuild and fs.exists(bin_p) and cur != nil and cur == want
+    return Result[String, String].ok(bin_p)
+  end
+  if !fs.write_file(src_p, want)
+    return Result[String, String].err("cannot write '#{src_p}'")
+  end
+  compile_hv_guard(src_p, bin_p)
+end
+
+def parse_sandbox_mode(raw: String) -> Result[String, String]
+  s = str.to_lower(str.trim(raw))
+  if s == "" or s == "none" or s == "off"
+    return Result[String, String].ok("none")
+  elsif s == "hv" or s == "vigil"
+    return Result[String, String].ok("hv")
+  end
+  Result[String, String].err("unknown sandbox mode '#{raw}' (none, hv)")
+end

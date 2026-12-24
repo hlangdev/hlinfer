@@ -6,3 +6,6 @@ opt = 3
 
 [dependencies]
 hltensor = { github = "hlangdev/hllibs", tag = "v0.5.2", subdir = "hltensor" }
+
+[patch]
+hltensor = "../hllibs/hltensor"

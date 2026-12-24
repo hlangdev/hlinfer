@@ -10,6 +10,7 @@ import "std/process" as process
 import "std/result" as result
 import "std/str" as str
 import chat_template
+import hv_sandbox
 
 @[nogc]
 def approval_ask() -> I32
@@ -56,8 +57,9 @@ class ToolWorkspace
   approval_mode: I32
   allow_outside: Bool
   max_output_bytes: Usize
+  hv_guard: hv_sandbox.HvClient?
 
-  def initialize(root_dir: String, @approval_mode: I32 = 0, @allow_outside: Bool = false, @max_output_bytes: Usize = 16384)
+  def initialize(root_dir: String, @approval_mode: I32 = 0, @allow_outside: Bool = false, @max_output_bytes: Usize = 16384, @hv_guard: hv_sandbox.HvClient? = nil)
     canon = match fs.realpath(root_dir)
     when .ok(rp)
       rp
@@ -304,7 +306,18 @@ def tool_read_file(ws: ToolWorkspace, args_v: json.JsonValue) -> ToolExecResult
   if fs.is_dir(full)
     return ToolExecResult.new(false, "error: '#{raw_path}' is a directory; use list_dir")
   end
-  content_opt = fs.read_file(full)
+  hg = ws.hv_guard
+  content_opt: String? = nil
+  if hg != nil
+    match hg.fs_read(full)
+    when .ok(txt)
+      content_opt = txt
+    when .err(e)
+      return ToolExecResult.new(false, "error: #{e}")
+    end
+  else
+    content_opt = fs.read_file(full)
+  end
   if content_opt == nil
     return ToolExecResult.new(false, "error: failed to read '#{raw_path}'")
   end
@@ -363,7 +376,14 @@ def tool_write_file(ws: ToolWorkspace, args_v: json.JsonValue) -> ToolExecResult
       return ToolExecResult.new(false, "error: cannot create parent directory '#{parent}'")
     end
   end
-  if !fs.write_file(full, content_opt)
+  hg = ws.hv_guard
+  if hg != nil
+    match hg.fs_write(full, content_opt)
+    when .ok(_)
+    when .err(e)
+      return ToolExecResult.new(false, "error: #{e}")
+    end
+  elsif !fs.write_file(full, content_opt)
     return ToolExecResult.new(false, "error: failed to write '#{raw_path}'")
   end
   n_lines = str.split(content_opt, '\n').len
@@ -416,7 +436,18 @@ def tool_edit_file(ws: ToolWorkspace, args_v: json.JsonValue) -> ToolExecResult
   when .err(e)
     return ToolExecResult.new(false, "error: #{e}")
   end
-  orig = fs.read_file(full)
+  hg = ws.hv_guard
+  orig: String? = nil
+  if hg != nil
+    match hg.fs_read(full)
+    when .ok(txt)
+      orig = txt
+    when .err(e)
+      return ToolExecResult.new(false, "error: #{e}")
+    end
+  else
+    orig = fs.read_file(full)
+  end
   if orig == nil
     return ToolExecResult.new(false, "error: failed to read '#{raw_path}'")
   end
@@ -431,7 +462,13 @@ def tool_edit_file(ws: ToolWorkspace, args_v: json.JsonValue) -> ToolExecResult
     return ToolExecResult.new(false, "error: internal match error")
   end
   updated = orig.slice(0, idx).to_string + new_opt + orig.slice(idx + old_opt.len, orig.len).to_string
-  if !fs.write_file(full, updated)
+  if hg != nil
+    match hg.fs_write(full, updated)
+    when .ok(_)
+    when .err(e)
+      return ToolExecResult.new(false, "error: #{e}")
+    end
+  elsif !fs.write_file(full, updated)
     return ToolExecResult.new(false, "error: failed to write '#{raw_path}'")
   end
   rel = rel_to_root(ws.root, full)
@@ -727,6 +764,9 @@ def execute_tool_call(ws: ToolWorkspace, call: chat_template.ToolCall, ask_fn: F
       return ToolExecResult.new(false, "Permission denied: tool '#{call.name}' is disabled in read-only mode.", "", true)
     elsif ws.approval_mode == approval_ask()
       prev = preview_tool_call(call)
+      if ws.hv_guard != nil and call.name == "run_command"
+        prev = "[OUTSIDE HV fs sandbox] #{prev}"
+      end
       ans = str.to_lower(str.trim(ask_fn(call.name, prev)))
       if ans == "a" or ans == "always" or ans == "auto"
         ws.approval_mode = approval_auto()

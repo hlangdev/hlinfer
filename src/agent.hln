@@ -24,6 +24,7 @@ class AgentConfig
   extra_system: String
   quiet: Bool
   hv_guard: hv_sandbox.HvClient?
+  verify_after_edit: Bool
 
   def initialize(
       @cwd: String,
@@ -38,7 +39,8 @@ class AgentConfig
       @no_color: Bool = false,
       @extra_system: String = "",
       @quiet: Bool = false,
-      @hv_guard: hv_sandbox.HvClient? = nil
+      @hv_guard: hv_sandbox.HvClient? = nil,
+      @verify_after_edit: Bool = false
     )
   end
 end
@@ -71,7 +73,7 @@ def agent_ansi(no_color: Bool, code: String) -> String
   "#{[27.to_u8].as_slice.to_string}[#{code}m"
 end
 
-# Trim old tool outputs while preserving the system prompt and recent turns.
+# Trim old tool outputs while preserving the system prompt, initial task, diagnostic lines, and recent turns.
 def compact_agent_messages(messages: Array[chat_template.ChatMessage], keep_recent: Usize = 6) -> Usize
   if messages.len <= keep_recent + 1
     return 0
@@ -82,8 +84,30 @@ def compact_agent_messages(messages: Array[chat_template.ChatMessage], keep_rece
   while i < cutoff
     m = messages[i]
     if m.role == "tool" and m.content.len > 240
-      head = m.content.slice(0, 180).to_string
-      m.content = "#{head}\n... [compacted prior tool output (#{m.content.len} bytes)]"
+      kept = Array[String].new()
+      lines = str.split(m.content, '\n')
+      if lines.len > 0
+        first_ln = lines[0]
+        if first_ln.len > 140
+          first_ln = "#{first_ln.slice(0, 140).to_string}..."
+        end
+        kept.push(first_ln)
+      end
+      li: Usize = 1
+      diag_cnt: Usize = 0
+      while li < lines.len and diag_cnt < 6
+        low = str.to_lower(lines[li])
+        if str.contains(low, "error") or str.contains(low, "fail") or str.contains(low, "undefined") or str.contains(low, "panic") or str.contains(low, "warning:")
+          d = lines[li]
+          if d.len > 160
+            d = "#{d.slice(0, 160).to_string}..."
+          end
+          kept.push(d)
+          diag_cnt += 1
+        end
+        li += 1
+      end
+      m.content = "#{str.join(kept, "\n")}\n... [compacted prior tool output (#{m.content.len} bytes)]"
       compacted += 1
     elsif m.role == "assistant" and m.content.len > 600
       m.content = "#{m.content.slice(0, 400).to_string}\n... [compacted]"
@@ -132,6 +156,8 @@ def run_agent_turn(
   last_cached: Usize = 0
   last_prompt: Usize = 0
   last_final = ""
+  edited_since_verify = false
+  nudged_verify = false
 
   while steps < cfg.max_steps
     steps += 1
@@ -211,6 +237,11 @@ def run_agent_turn(
     last_final = parsed.content
 
     if parsed.tool_calls.len == 0
+      if cfg.verify_after_edit and edited_since_verify and !nudged_verify and steps < cfg.max_steps
+        nudged_verify = true
+        messages.push(chat_template.ChatMessage.new("user", "You edited files without verifying them. Call build_and_test (or run_command) to verify your changes, or explain why verification was skipped."))
+        next
+      end
       return Result[AgentTurnResult, String].ok(
         AgentTurnResult.new(last_final, steps, exec_count, tot_gen, last_cached, last_prompt, false)
       )
@@ -222,6 +253,11 @@ def run_agent_turn(
       end
       tres = tools.execute_tool_call(ws, tc, ask_fn)
       exec_count += 1
+      if tres.ok and (tc.name == "write_file" or tc.name == "edit_file")
+        edited_since_verify = true
+      elsif tc.name == "build_and_test" or tc.name == "run_command"
+        edited_since_verify = false
+      end
       if !cfg.quiet
         if tres.diff_preview.len > 0
           on_text("#{c_d}#{tres.diff_preview}#{c_r}\n")

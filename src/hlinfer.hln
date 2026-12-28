@@ -19,6 +19,9 @@ import "std/tls" as tls
 import "std/url" as url
 import "hltensor" as hlt
 import "hltensor/gpu" as hlgpu_t
+import "hltensor/gpu_graph" as hlgg
+import "hltensor/gpu_prefill" as hlpf
+import "hltensor/lora" as hllora
 import "hltensor/model" as hlm
 import "hltensor/plane" as hlp
 import "hltensor/quant" as hlq
@@ -718,6 +721,84 @@ def upload_linear_to_gpu(gpu: hlgpu_t.TensorGpu, ls: hlm.LinearStorage, fallback
   nil
 end
 
+def merge_lora_into_linear(ls: hlm.LinearStorage, lw: hllora.LoraLayerWeights, fallback_mode: I32, qpool: hlq.QuantPool, threads: I32) -> Result[Bool, String]
+  if ls.rows != lw.out_dim or ls.cols != lw.in_dim
+    return Result[Bool, String].err("LoRA shape mismatch for layer #{lw.layer_idx}.#{lw.target}: weight #{ls.rows}x#{ls.cols}, LoRA #{lw.out_dim}x#{lw.in_dim}")
+  end
+  eff = fallback_mode
+  if ls.eff_mode >= 0
+    eff = ls.eff_mode
+  end
+  n = ls.rows * ls.cols
+  if eff == quant_f32
+    if ls.f32_data.len < n
+      return Result[Bool, String].err("missing f32 buffer for LoRA target #{lw.layer_idx}.#{lw.target}")
+    end
+    hllora.merge_lora_into_f32(lw, ls.f32_data.ptr)
+    return Result[Bool, String].ok(true)
+  end
+  tmp_f32 = Heap.alloc_slice[F32](n)
+  defer Heap.free_slice(tmp_f32)
+  hls.dequantize_by_mode(eff, ls.q_data.ptr, n, tmp_f32.ptr)
+  hllora.merge_lora_into_f32(lw, tmp_f32.ptr)
+  base_mode = hls.quant_base_mode(eff)
+  if eff == quant_q8k_rep or eff == quant_q4k_rep
+    base_bytes = hls.quant_byte_len(base_mode, n)
+    tmp_q = Heap.alloc_slice[U8](base_bytes)
+    defer Heap.free_slice(tmp_q)
+    _ = qpool.quantize(base_mode, tmp_f32.ptr, n, tmp_q.ptr)
+    _ = qpool.repack(eff, tmp_q.ptr, n, ls.q_data.ptr)
+  else
+    _ = qpool.quantize(eff, tmp_f32.ptr, n, ls.q_data.ptr)
+  end
+  Result[Bool, String].ok(true)
+end
+
+def apply_lora_to_model(m: InferModel, adapter: hllora.LoraAdapter, threads: I32) -> Result[Usize, String]
+  if m.mapped != nil
+    return Result[Usize, String].err("cannot merge LoRA into read-only mmap cache; load with use_cache=false")
+  end
+  nw = threads
+  if nw <= 0
+    nw = default_threads()
+  end
+  qpool = hlq.QuantPool.new(nw)
+  defer qpool.shutdown()
+  qm = m.weights.quant_mode
+  merged: Usize = 0
+  li: Usize = 0
+  while li < adapter.layers.len
+    lw = adapter.layers[li]
+    if lw.layer_idx < m.weights.layers.len
+      tl = m.weights.layers[lw.layer_idx]
+      if lw.target == "q_proj"
+        _ = merge_lora_into_linear(tl.wq, lw, qm, qpool, nw)?
+        merged += 1
+      elsif lw.target == "k_proj"
+        _ = merge_lora_into_linear(tl.wk, lw, qm, qpool, nw)?
+        merged += 1
+      elsif lw.target == "v_proj"
+        _ = merge_lora_into_linear(tl.wv, lw, qm, qpool, nw)?
+        merged += 1
+      elsif lw.target == "o_proj"
+        _ = merge_lora_into_linear(tl.wo, lw, qm, qpool, nw)?
+        merged += 1
+      elsif lw.target == "gate_proj"
+        _ = merge_lora_into_linear(tl.w1, lw, qm, qpool, nw)?
+        merged += 1
+      elsif lw.target == "up_proj"
+        _ = merge_lora_into_linear(tl.w3, lw, qm, qpool, nw)?
+        merged += 1
+      elsif lw.target == "down_proj"
+        _ = merge_lora_into_linear(tl.w2, lw, qm, qpool, nw)?
+        merged += 1
+      end
+    end
+    li += 1
+  end
+  Result[Usize, String].ok(merged)
+end
+
 def try_attach_gpu(m: InferModel, strict: Bool) -> Result[Bool, String]
   qm = m.weights.quant_mode
   if qm != quant_f32 and qm != quant_q8 and qm != quant_q4 and qm != quant_q8k_rep and qm != quant_q4k_rep
@@ -734,6 +815,15 @@ def try_attach_gpu(m: InferModel, strict: Bool) -> Result[Bool, String]
     return Result[Bool, String].ok(false)
   end
   gpu = gpu_opt
+  if !m.has_qk_norm
+    g_opt = hlt.open_gpu_graph(m.weights.cfg(), m.weights.layers, m.weights.out_norm, m.weights.lm_head, qm, gpu)
+    if g_opt != nil
+      m.gpu_tgpu = gpu
+      m.gpu_graph = g_opt
+      m.gpu_prefill = hlt.open_gpu_prefill(g_opt, 64)
+      return Result[Bool, String].ok(true)
+    end
+  end
   glayers = Array[GpuLayerWeights].new()
   for lw in m.weights.layers
     glayers.push(GpuLayerWeights.new(
@@ -770,6 +860,10 @@ class InferModel
   rope_scale_type: String
   rope_scale_factor: F64
   gpu_state: GpuModelState?
+  gpu_tgpu: hlgpu_t.TensorGpu?
+  gpu_graph: hlgg.GpuGraph?
+  gpu_prefill: hlpf.GpuPrefill?
+  display_name_override: String
   freed: Bool
 
   def initialize(
@@ -783,10 +877,22 @@ class InferModel
       @rope_scale_factor: F64 = 1.0
     )
     @gpu_state = nil
+    @gpu_tgpu = nil
+    @gpu_graph = nil
+    @gpu_prefill = nil
+    @display_name_override = ""
     @freed = false
   end
 
   def device_label() -> String
+    gg = @gpu_graph
+    if gg != nil
+      gp = @gpu_prefill
+      if gp != nil
+        return "Vulkan Graph+Prefill (#{gg.tgpu.device_name()})"
+      end
+      return "Vulkan Graph (#{gg.tgpu.device_name()})"
+    end
     gs = @gpu_state
     if gs != nil
       return "Vulkan (#{gs.gpu.device_name()})"
@@ -799,6 +905,21 @@ class InferModel
       return
     end
     @freed = true
+    gp = @gpu_prefill
+    if gp != nil
+      gp.destroy()
+      @gpu_prefill = nil
+    end
+    gg = @gpu_graph
+    if gg != nil
+      gg.destroy()
+      @gpu_graph = nil
+    end
+    gt = @gpu_tgpu
+    if gt != nil
+      gt.destroy()
+      @gpu_tgpu = nil
+    end
     gs = @gpu_state
     if gs != nil
       gs.destroy()
@@ -1075,8 +1196,20 @@ def rewind_session_for_prefix(sess: hlsamp.TransformerSession, prompt_ids: Array
 end
 
 def advance_token(m: InferModel, sess: hlsamp.TransformerSession, threads: I32, tok_id: Usize) -> Result[Bool, String]
-  use_gpu = m.gpu_state != nil
+  gg = m.gpu_graph
   cfg = m.weights.cfg()
+  if gg != nil and m.rope_scale_factor <= 1.0
+    if sess.pos >= cfg.max_seq
+      return Result[Bool, String].err("KV cache limit reached")
+    end
+    hlm.embed_token_into(m.weights.embed_tokens, tok_id, cfg.dim, sess.x.ptr)
+    if gg.forward_token_logits(sess.x.ptr, sess.pos, sess.logits.ptr)
+      sess.pos += 1
+      sess.history.push(tok_id)
+      return Result[Bool, String].ok(true)
+    end
+  end
+  use_gpu = m.gpu_state != nil
   is_hybrid = cfg.use_embed_norm or cfg.rmsnorm_unit_offset or cfg.use_weightless_qk_norm or cfg.sliding_window > 0 or cfg.qk_scale_factor != 1.0 or cfg.output_multiplier != 1.0 or cfg.final_logit_softcapping > 0.0
   if !use_gpu and threads <= 1
     if !forward_token_nogc(m.weights, m.qk_norms, tok_id, sess.pos, sess.k_cache.ptr, sess.v_cache.ptr, sess.logits.ptr, m.rope_scale_factor)
@@ -1227,6 +1360,45 @@ def generate_stream_ex(
   rng = hlsamp.RngState.new(sampler.seed)
   t0 = time.monotonic_ns()
   pi = start_idx
+  gp = m.gpu_prefill
+  gg = m.gpu_graph
+  if gp != nil and gg != nil and m.rope_scale_factor <= 1.0 and prompt_ids.len - pi >= 2
+    dim = m.weights.cfg().dim
+    last_idx = prompt_ids.len - 1
+    chunk_buf = Heap.alloc_slice[F32](gp.max_chunk * dim)
+    defer Heap.free_slice(chunk_buf)
+    prefill_ok = true
+    while pi < last_idx
+      cnt = last_idx - pi
+      if cnt > gp.max_chunk
+        cnt = gp.max_chunk
+      end
+      ci: Usize = 0
+      while ci < cnt
+        hlm.embed_token_into(m.weights.embed_tokens, prompt_ids[pi + ci], dim, &chunk_buf.ptr[ci * dim])
+        ci += 1
+      end
+      if !gp.prefill_chunk_kv(chunk_buf.ptr, cnt, pi)
+        prefill_ok = false
+        break
+      end
+      cj: Usize = 0
+      while cj < cnt
+        sess.pos += 1
+        sess.history.push(prompt_ids[pi + cj])
+        cj += 1
+      end
+      pi += cnt
+    end
+    if prefill_ok and pi == last_idx
+      hlm.embed_token_into(m.weights.embed_tokens, prompt_ids[last_idx], dim, sess.x.ptr)
+      if gg.forward_token_logits(sess.x.ptr, sess.pos, sess.logits.ptr)
+        sess.pos += 1
+        sess.history.push(prompt_ids[last_idx])
+        pi = prompt_ids.len
+      end
+    end
+  end
   while pi < prompt_ids.len
     _ = advance_token(m, sess, threads, prompt_ids[pi])?
     pi += 1
@@ -1995,7 +2167,10 @@ def run_interactive_tui(m: InferModel, sys_prompt: String, threads: I32, max_tok
   c_r = ansi(no_color, "0")
   cfg = m.weights.cfg()
   mib = m.weights.weight_bytes.to_f64 / 1048576.0
-  label = display_model_name(m.model_dir)
+  label = m.display_name_override
+  if label.len == 0
+    label = display_model_name(m.model_dir)
+  end
   puts("#{c_b}#{c_c}hlinfer #{version}#{c_r} · #{c_b}#{label}#{c_r} · #{m.device_label()} (#{cfg.n_layers}L · #{quant_mode_name(m.weights.quant_mode)} · #{fmt_f2(mib)} MiB · #{threads}T · ctx #{cfg.max_seq})\n#{c_d}Commands: /reset · /think · /quit#{c_r}")
   sess = hlt.new_transformer_session(m.weights, threads)
   defer sess.free_mem()
@@ -2459,8 +2634,22 @@ def cli_run(cmd: String, start_idx: Usize, ap: args.ArgParser, allow_prompt: Boo
     return run_nemotron_cli(cmd, spec, resolved_dir, qmode, threads, max_ctx, max_tokens, ap, hv_guard)
   end
 
-  m = load_model(spec, qmode, threads, max_ctx, true, true)?
+  lora_path = ap.get_opt_or("lora", "")
+  model_name_opt = ap.get_opt_or("model-name", "")
+  m = load_model(spec, qmode, threads, max_ctx, true, lora_path.len == 0)?
   defer m.free_mem()
+
+  if lora_path.len > 0
+    ad = hlt.load_lora_adapter(lora_path)?
+    merged_cnt = apply_lora_to_model(m, ad, threads)?
+    if model_name_opt.len == 0 and ad.display_name.len > 0
+      model_name_opt = ad.display_name
+    end
+    eputs("Applied LoRA adapter '#{lora_path}' (#{merged_cnt} tensors, rank=#{ad.rank}, alpha=#{ad.alpha})")
+  end
+  if model_name_opt.len > 0
+    m.display_name_override = model_name_opt
+  end
 
   if dev_mode == device_gpu or dev_mode == device_auto
     attached = try_attach_gpu(m, dev_mode == device_gpu)?
@@ -2485,6 +2674,9 @@ def cli_run(cmd: String, start_idx: Usize, ap: args.ArgParser, allow_prompt: Boo
     sess = hlt.new_transformer_session(m.weights, threads)
     defer sess.free_mem()
     resolved_id = resolve_hf_repo(spec)
+    if m.display_name_override.len > 0
+      resolved_id = m.display_name_override
+    end
     alias_id = ""
     if resolved_id != spec and !fs.exists(spec)
       alias_id = spec
@@ -2507,8 +2699,13 @@ def cli_run(cmd: String, start_idx: Usize, ap: args.ArgParser, allow_prompt: Boo
     extra_sys = opt2(ap, "system", "s", "")
     sess = hlt.new_transformer_session(m.weights, threads)
     defer sess.free_mem()
-    backend = make_gen_backend(m, sess, threads, resolve_hf_repo(spec), spec)
-    acfg = agent.AgentConfig.new(cwd, app_mode, max_steps, max_tokens, temp_val, top_p_val, top_k_val, seed_val, no_think, no_color, extra_sys, false, hv_guard)
+    agent_model_id = resolve_hf_repo(spec)
+    if m.display_name_override.len > 0
+      agent_model_id = m.display_name_override
+    end
+    backend = make_gen_backend(m, sess, threads, agent_model_id, spec)
+    verify_edits = ap.has_flag("verify-edits")
+    acfg = agent.AgentConfig.new(cwd, app_mode, max_steps, max_tokens, temp_val, top_p_val, top_k_val, seed_val, no_think, no_color, extra_sys, false, hv_guard, verify_edits)
     if ap.positionals.len >= 2
       prm = Array[String].new()
       for pi in 1..ap.positionals.len
@@ -2617,10 +2814,10 @@ def cli_main(argv: Array[String], allow_prompt: Bool = true) -> I32
   end
   ap = args.ArgParser.new()
   ap.set_strict(true)
-  for fl in ["no-think", "no-color", "force"]
+  for fl in ["no-think", "no-color", "force", "verify-edits"]
     ap.register_flag(fl)
   end
-  for op in ["q", "quant", "n", "max-tokens", "c", "ctx", "t", "temp", "T", "threads", "s", "system", "top-p", "top-k", "seed", "host", "port", "api-key", "cwd", "approval", "max-steps", "device", "sandbox"]
+  for op in ["q", "quant", "n", "max-tokens", "c", "ctx", "t", "temp", "T", "threads", "s", "system", "top-p", "top-k", "seed", "host", "port", "api-key", "cwd", "approval", "max-steps", "device", "sandbox", "lora", "model-name"]
     ap.register_opt(op)
   end
   ap.parse(argv, start_idx)

@@ -1,0 +1,77 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+# Deterministic 6-language tool, outline, diagnostic, revert, and compaction tests.
+
+import "std/fs" as fs
+import "std/json" as json
+import "std/path" as path
+import "std/str" as str
+import "std/test" as test
+import "../src/chat_template" as ct
+import "../src/tools" as tools
+import "../src/tools_lang" as tl
+import "../src/agent" as ag
+
+def test_6lang_outlines_and_commands() -> Void
+  test.assert(str.contains(tl.extract_file_outline("main.hln", "def add(a: I32) -> I32\n  a\nend\nstruct Foo\n  x: I32\nend\n"), "1: def add"), "H outline")
+  test.assert(str.contains(tl.extract_file_outline("gate.hlv", "intent read_ws\nend\ndef check() -> Bool\n  true\nend\n"), "1: intent read_ws"), "HV outline")
+  test.assert(str.contains(tl.extract_file_outline("app.v", "pub fn main() {\n}\nstruct Bar {\n}\n"), "1: pub fn main"), "V outline")
+  test.assert(str.contains(tl.extract_file_outline("util.c", "int add(int a, int b) {\n  return a + b;\n}\n"), "1: int add"), "C outline")
+  test.assert(str.contains(tl.extract_file_outline("mod.cpp", "class Widget {\n};\nnamespace ui {\n}\n"), "1: class Widget"), "C++ outline")
+  test.assert(str.contains(tl.extract_file_outline("lib.rs", "pub fn run() {}\npub struct State {}\n"), "1: pub fn run"), "Rust outline")
+  test.assert(str.contains(tl.extract_file_outline("main.go", "func main() {}\ntype Config struct{}\n"), "1: func main"), "Go outline")
+
+  root = "/tmp/hlinfer_6lang_cmd_test"
+  _ = fs.remove_all(root)
+  _ = fs.mkdir_all(root)
+  defer fs.remove_all(root)
+  test.assert(tl.build_and_test_command(root, "h", "a_test.hln") == "hlc test 'a_test.hln'", "H test cmd")
+  test.assert(tl.build_and_test_command(root, "hv", "g.hlv") == "hvc check 'g.hlv'", "HV check cmd")
+  test.assert(tl.build_and_test_command(root, "v", "x_test.v") == "v test 'x_test.v'", "V test cmd")
+  test.assert(tl.build_and_test_command(root, "v", "x.v") == "v -check 'x.v'", "V check cmd")
+  test.assert(str.contains(tl.build_and_test_command(root, "c", "u.c"), "gcc -std=c11"), "C cmd")
+  test.assert(str.contains(tl.build_and_test_command(root, "cpp", "u.cpp"), "g++ -std=c++20"), "C++ cmd")
+  test.assert(str.contains(tl.build_and_test_command(root, "rust", "u.rs"), "rustc --edition=2021"), "Rust cmd")
+  test.assert(str.contains(tl.build_and_test_command(root, "go", "./..."), "go vet"), "Go cmd")
+
+  diags = tl.extract_diagnostics("ok line\nsrc/foo.hln:12:5: error: undefined variable 'bar'\n--- FAIL: TestX\n")
+  test.assert(str.contains(diags, "undefined variable 'bar'"), "diag keeps compiler error")
+  test.assert(str.contains(diags, "--- FAIL: TestX"), "diag keeps test fail")
+end
+
+def test_revert_and_project_detect_and_compaction() -> Void
+  root = "/tmp/hlinfer_revert_test"
+  _ = fs.remove_all(root)
+  _ = fs.mkdir_all(root)
+  defer fs.remove_all(root)
+  _ = fs.write_file(path.join(root, "h.toml"), "[package]\nname = \"demo\"\n")
+  f = path.join(root, "demo.hln")
+  _ = fs.write_file(f, "def f() -> I32\n  1\nend\n")
+
+  ws = tools.ToolWorkspace.new(root, tools.approval_auto())
+  det = tools.execute_tool_call(ws, ct.ToolCall.new("c1", "project_detect", "{}"), fn(_a: String, _b: String) -> String do "y" end)
+  test.assert(det.ok and str.contains(det.output, "h.toml"), "project_detect finds h.toml")
+
+  er = tools.execute_tool_call(ws, ct.ToolCall.new("c2", "edit_file", "{\"path\":\"demo.hln\",\"old_text\":\"  1\",\"new_text\":\"  2\"}"), fn(_a: String, _b: String) -> String do "y" end)
+  test.assert(er.ok and str.contains(fs.read_file(f) ?? "", "  2"), "edit applied")
+
+  rv = tools.execute_tool_call(ws, ct.ToolCall.new("c3", "revert_last_edit", "{}"), fn(_a: String, _b: String) -> String do "y" end)
+  test.assert(rv.ok and str.contains(fs.read_file(f) ?? "", "  1"), "revert restored original")
+
+  # Write new file and revert removes it
+  wr = tools.execute_tool_call(ws, ct.ToolCall.new("c4", "write_file", "{\"path\":\"tmp.hln\",\"content\":\"# hi\\n\"}"), fn(_a: String, _b: String) -> String do "y" end)
+  test.assert(wr.ok and fs.is_file(path.join(root, "tmp.hln")), "new file created")
+  rv2 = tools.execute_tool_call(ws, ct.ToolCall.new("c5", "revert_last_edit", "{}"), fn(_a: String, _b: String) -> String do "y" end)
+  test.assert(rv2.ok and !fs.exists(path.join(root, "tmp.hln")), "revert removed created file")
+
+  # Structured compaction keeps error line inside verbose old tool output
+  msgs = Array[ct.ChatMessage].new()
+  msgs.push(ct.ChatMessage.new("system", "sys"))
+  pad = "building module alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega\n"
+  msgs.push(ct.ChatMessage.new("tool", "#{pad}#{pad}#{pad}src/x.rs:42:9: error[E0382]: borrow of moved value\n#{pad}", "build_and_test", "t1"))
+  msgs.push(ct.ChatMessage.new("assistant", "checking"))
+  msgs.push(ct.ChatMessage.new("user", "continue"))
+  n_comp = ag.compact_agent_messages(msgs, 2)
+  test.assert_eq_u64(n_comp.to_u64, 1, "compacted 1 old tool output")
+  test.assert(str.contains(msgs[1].content, "E0382"), "compaction preserved diagnostic line")
+end

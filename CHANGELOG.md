@@ -3,6 +3,9 @@
 ## [Unreleased]
 
 ### Added
+- Wired `hltensor/gpu_prefill` (`GpuPrefill`, chunk=64) onto the open `GpuGraph` path in `src/hlinfer.hln` with zero duplicate VRAM uploads and clean fallback to existing `gpu_state`/CPU paths.
+- Added runtime LoRA adapter loading and merging (`--lora`, `--model-name`, `merge_lora_into_linear`, `apply_lora_to_model`) and opt-in edit verification nudge (`--verify-edits`) in `src/hlinfer.hln` and `src/agent.hln`.
+- Added 6-language workspace tooling (`src/tools_lang.hln`: `project_detect`, `file_outline`, `build_and_test`, `extract_diagnostics` for H, HV, V, C, C++, Rust, and Go), edit snapshot/revert history (`EditSnapshot`, `revert_last_edit` in `src/tools.hln`), diagnostic-preserving message compaction (`compact_agent_messages` in `src/agent.hln`), and unit tests in `tests/agent_6lang_test.hln`.
 - Added interactive model selector for `hlinfer chat` (and TTY `hlinfer agent` / `hlinfer serve` when called without a model), defaulting `--device` to `auto` so Vulkan GPU is used automatically when available, labeling complete cached models `[ready]` and interrupted downloads `[resume]`, and showing the real model name and active device in the chat banner.
 - Added Vulkan GPU upload support for native `q4_k_rep` and `q8_k_rep` weights (`upload_linear_to_gpu`, `try_attach_gpu`) so `--device gpu` runs directly on the default `.hlmap` cache without falling back to `q4_0`.
 - Added short coding alias `coder` (`Qwen/Qwen2.5-Coder-7B-Instruct`) and updated CLI usage output to show `--device cpu|gpu|auto` on `serve`/`agent` and a quick-start coding command.

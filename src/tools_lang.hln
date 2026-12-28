@@ -1,0 +1,286 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+# Stateless 6-language project detection, symbol outline extraction, build/test
+# command selection, and structured compiler diagnostic formatting (H, HV, V, C, C++, Rust, Go).
+
+import "std/fs" as fs
+import "std/path" as path
+import "std/process" as process
+import "std/str" as str
+
+def lang_from_ext(file_path: String) -> String
+  low = str.to_lower(file_path)
+  if str.ends_with(low, ".hln")
+    return "h"
+  elsif str.ends_with(low, ".hlv")
+    return "hv"
+  elsif str.ends_with(low, ".v")
+    return "v"
+  elsif str.ends_with(low, ".c") or str.ends_with(low, ".h")
+    return "c"
+  elsif str.ends_with(low, ".cpp") or str.ends_with(low, ".cc") or str.ends_with(low, ".cxx") or str.ends_with(low, ".hpp") or str.ends_with(low, ".hh") or str.ends_with(low, ".hxx")
+    return "cpp"
+  elsif str.ends_with(low, ".rs")
+    return "rust"
+  elsif str.ends_with(low, ".go")
+    return "go"
+  end
+  ""
+end
+
+def detect_project_summary(root: String) -> String
+  lines = Array[String].new()
+  lines.push("workspace: #{root}")
+
+  manifests = Array[String].new()
+  for mf in ["h.toml", "v.mod", "Cargo.toml", "go.mod", "CMakeLists.txt", "Makefile", "meson.build", "build.zig"]
+    if fs.is_file(path.join(root, mf))
+      manifests.push(mf)
+    end
+  end
+  if manifests.len > 0
+    lines.push("manifests: #{str.join(manifests, ", ")}")
+  else
+    lines.push("manifests: (none)")
+  end
+
+  langs = Array[String].new()
+  if fs.is_file(path.join(root, "h.toml"))
+    langs.push("h")
+  end
+  if fs.is_file(path.join(root, "v.mod"))
+    langs.push("v")
+  end
+  if fs.is_file(path.join(root, "Cargo.toml"))
+    langs.push("rust")
+  end
+  if fs.is_file(path.join(root, "go.mod"))
+    langs.push("go")
+  end
+  if fs.is_file(path.join(root, "CMakeLists.txt"))
+    langs.push("cpp")
+  end
+  if langs.len > 0
+    lines.push("detected_languages: #{str.join(langs, ", ")}")
+  end
+
+  tools_ok = Array[String].new()
+  for bin in ["hlc", "hvc", "v", "gcc", "g++", "clang", "clang++", "rustc", "cargo", "go", "make"]
+    if process.look_path(bin) != nil
+      tools_ok.push(bin)
+    end
+  end
+  if tools_ok.len > 0
+    lines.push("toolchains: #{str.join(tools_ok, ", ")}")
+  else
+    lines.push("toolchains: (none found on PATH)")
+  end
+
+  if fs.is_file(path.join(root, "HCODE.md"))
+    lines.push("instructions: HCODE.md")
+  end
+  if fs.is_file(path.join(root, "AGENTS.md"))
+    lines.push("instructions: AGENTS.md")
+  end
+  str.join(lines, "\n")
+end
+
+priv def is_outline_line(lang: String, raw_line: String) -> Bool
+  trimmed = str.trim(raw_line)
+  if trimmed.len == 0
+    return false
+  end
+  # Ignore comment lines
+  if str.starts_with(trimmed, "#") or str.starts_with(trimmed, "//") or str.starts_with(trimmed, "/*") or str.starts_with(trimmed, "*")
+    return false
+  end
+  if lang == "h" or lang == "hv"
+    return str.starts_with(trimmed, "def ") or str.starts_with(trimmed, "mut def ") or \
+           str.starts_with(trimmed, "priv def ") or str.starts_with(trimmed, "struct ") or \
+           str.starts_with(trimmed, "class ") or str.starts_with(trimmed, "enum ") or \
+           str.starts_with(trimmed, "interface ") or str.starts_with(trimmed, "union ") or \
+           str.starts_with(trimmed, "intent ") or str.starts_with(trimmed, "meta ") or \
+           str.starts_with(trimmed, "type ")
+  elsif lang == "v"
+    return str.starts_with(trimmed, "fn ") or str.starts_with(trimmed, "pub fn ") or \
+           str.starts_with(trimmed, "struct ") or str.starts_with(trimmed, "pub struct ") or \
+           str.starts_with(trimmed, "enum ") or str.starts_with(trimmed, "pub enum ") or \
+           str.starts_with(trimmed, "interface ") or str.starts_with(trimmed, "pub interface ") or \
+           str.starts_with(trimmed, "type ") or str.starts_with(trimmed, "pub type ")
+  elsif lang == "rust"
+    return str.starts_with(trimmed, "fn ") or str.starts_with(trimmed, "pub fn ") or \
+           str.starts_with(trimmed, "pub(crate) fn ") or str.starts_with(trimmed, "async fn ") or \
+           str.starts_with(trimmed, "struct ") or str.starts_with(trimmed, "pub struct ") or \
+           str.starts_with(trimmed, "enum ") or str.starts_with(trimmed, "pub enum ") or \
+           str.starts_with(trimmed, "trait ") or str.starts_with(trimmed, "pub trait ") or \
+           str.starts_with(trimmed, "impl ") or str.starts_with(trimmed, "impl<") or \
+           str.starts_with(trimmed, "mod ") or str.starts_with(trimmed, "pub mod ")
+  elsif lang == "go"
+    return str.starts_with(trimmed, "func ") or str.starts_with(trimmed, "type ")
+  elsif lang == "c" or lang == "cpp"
+    if raw_line[0] == ' ' or raw_line[0] == '\t'
+      return false
+    end
+    return str.starts_with(trimmed, "struct ") or str.starts_with(trimmed, "class ") or \
+           str.starts_with(trimmed, "enum ") or str.starts_with(trimmed, "namespace ") or \
+           str.starts_with(trimmed, "typedef ") or \
+           (str.contains(trimmed, "(") and !str.starts_with(trimmed, "if ") and \
+            !str.starts_with(trimmed, "for ") and !str.starts_with(trimmed, "while ") and \
+            !str.starts_with(trimmed, "switch ") and !str.starts_with(trimmed, "return "))
+  end
+  false
+end
+
+def extract_file_outline(file_path: String, content: String, max_items: Usize = 120) -> String
+  lang = lang_from_ext(file_path)
+  if lang.len == 0
+    return "no outline extractor for '#{file_path}' (supported: .hln, .hlv, .v, .c, .h, .cpp, .cc, .hpp, .rs, .go)"
+  end
+  lines = str.split(content, '\n')
+  out = Array[String].new()
+  i: Usize = 0
+  while i < lines.len and out.len < max_items
+    ln = lines[i]
+    if is_outline_line(lang, ln)
+      sig = str.trim(ln)
+      if sig.len > 140
+        sig = "#{sig.slice(0, 140).to_string}..."
+      end
+      out.push("#{i + 1}: #{sig}")
+    end
+    i += 1
+  end
+  if out.len == 0
+    return "no symbols detected in #{file_path} (#{lines.len} lines, lang=#{lang})"
+  end
+  "outline #{file_path} (lang=#{lang}, #{out.len} symbols / #{lines.len} lines):\n#{str.join(out, "\n")}"
+end
+
+def is_diag_line(line: String) -> Bool
+  low = str.to_lower(line)
+  str.contains(low, "error:") or str.contains(low, "error[") or \
+  str.contains(low, "warning:") or str.contains(low, "parse error") or \
+  str.contains(low, "undefined ") or str.contains(low, "cannot find") or \
+  str.contains(low, "fatal error") or str.contains(low, "fail ") or \
+  str.contains(low, "--- fail") or str.contains(low, "panic:")
+end
+
+def extract_diagnostics(combined: String, max_diags: Usize = 40) -> String
+  lines = str.split(combined, '\n')
+  hits = Array[String].new()
+  i: Usize = 0
+  while i < lines.len and hits.len < max_diags
+    trimmed = str.trim(lines[i])
+    if trimmed.len > 0 and is_diag_line(trimmed)
+      if trimmed.len > 220
+        trimmed = "#{trimmed.slice(0, 220).to_string}..."
+      end
+      hits.push(trimmed)
+    end
+    i += 1
+  end
+  if hits.len == 0
+    return ""
+  end
+  "diagnostics (#{hits.len}):\n#{str.join(hits, "\n")}"
+end
+
+def shell_quote_arg(s: String) -> String
+  out = Array[U8].new()
+  out.push('\'')
+  i: Usize = 0
+  while i < s.len
+    if s[i] == '\''
+      out.push('\'')
+      out.push('\\')
+      out.push('\'')
+      out.push('\'')
+    else
+      out.push(s[i])
+    end
+    i += 1
+  end
+  out.push('\'')
+  out.as_slice.to_string
+end
+
+def build_and_test_command(root: String, raw_lang: String, target: String) -> String
+  lang = str.to_lower(str.trim(raw_lang))
+  if lang.len == 0 or lang == "auto"
+    if target.len > 0
+      lang = lang_from_ext(target)
+    end
+  end
+  if lang.len == 0 or lang == "auto"
+    if fs.is_file(path.join(root, "h.toml"))
+      lang = "h"
+    elsif fs.is_file(path.join(root, "Cargo.toml"))
+      lang = "rust"
+    elsif fs.is_file(path.join(root, "go.mod"))
+      lang = "go"
+    elsif fs.is_file(path.join(root, "v.mod"))
+      lang = "v"
+    elsif fs.is_file(path.join(root, "Makefile"))
+      return "make test"
+    elsif fs.is_file(path.join(root, "CMakeLists.txt"))
+      lang = "cpp"
+    end
+  end
+
+  qt = ""
+  if target.len > 0
+    qt = shell_quote_arg(target)
+  end
+
+  if lang == "h"
+    if qt.len > 0
+      return "hlc test #{qt}"
+    elsif fs.is_file(path.join(root, "Makefile"))
+      return "make test"
+    end
+    return "hlc test ."
+  elsif lang == "hv"
+    if qt.len > 0
+      return "hvc check #{qt}"
+    end
+    return "make test"
+  elsif lang == "v"
+    if qt.len > 0
+      if str.contains(target, "_test.v")
+        return "v test #{qt}"
+      end
+      return "v -check #{qt}"
+    end
+    return "v test ."
+  elsif lang == "c"
+    if qt.len > 0
+      return "gcc -std=c11 -Wall -Wextra -fsyntax-only #{qt}"
+    elsif fs.is_file(path.join(root, "Makefile"))
+      return "make test"
+    end
+    return "gcc -std=c11 -Wall -Wextra -fsyntax-only *.c"
+  elsif lang == "cpp" or lang == "c++"
+    if qt.len > 0
+      return "g++ -std=c++20 -Wall -Wextra -fsyntax-only #{qt}"
+    elsif fs.is_file(path.join(root, "Makefile"))
+      return "make test"
+    end
+    return "g++ -std=c++20 -Wall -Wextra -fsyntax-only *.cpp"
+  elsif lang == "rust" or lang == "rs"
+    if fs.is_file(path.join(root, "Cargo.toml"))
+      if qt.len > 0
+        return "cargo test --offline #{qt}"
+      end
+      return "cargo test --offline"
+    elsif qt.len > 0
+      return "rustc --edition=2021 --crate-type lib -D warnings -o /dev/null #{qt}"
+    end
+    return "cargo test --offline"
+  elsif lang == "go" or lang == "golang"
+    if qt.len > 0
+      return "go vet #{qt} && go test #{qt}"
+    end
+    return "go vet ./... && go test ./..."
+  end
+  ""
+end

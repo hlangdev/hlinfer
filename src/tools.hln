@@ -11,6 +11,7 @@ import "std/result" as result
 import "std/str" as str
 import chat_template
 import hv_sandbox
+import tools_lang
 
 @[nogc]
 def approval_ask() -> I32
@@ -49,7 +50,17 @@ def approval_mode_name(mode: I32) -> String
 end
 
 def is_mutating_tool(name: String) -> Bool
-  name == "write_file" or name == "edit_file" or name == "run_command"
+  name == "write_file" or name == "edit_file" or name == "run_command" or name == "build_and_test" or name == "revert_last_edit"
+end
+
+class EditSnapshot
+  abs_path: String
+  rel_path: String
+  existed: Bool
+  prev_content: String
+
+  def initialize(@abs_path: String, @rel_path: String, @existed: Bool, @prev_content: String)
+  end
 end
 
 class ToolWorkspace
@@ -58,6 +69,7 @@ class ToolWorkspace
   allow_outside: Bool
   max_output_bytes: Usize
   hv_guard: hv_sandbox.HvClient?
+  edit_history: Array[EditSnapshot]
 
   def initialize(root_dir: String, @approval_mode: I32 = 0, @allow_outside: Bool = false, @max_output_bytes: Usize = 16384, @hv_guard: hv_sandbox.HvClient? = nil)
     canon = match fs.realpath(root_dir)
@@ -67,6 +79,11 @@ class ToolWorkspace
       normalize_lexical_path(root_dir)
     end
     @root = strip_trailing_slash(canon)
+    @edit_history = Array[EditSnapshot].new()
+  end
+
+  def record_snapshot(abs_p: String, existed: Bool, prev_content: String) -> Void
+    @edit_history.push(EditSnapshot.new(abs_p, rel_to_root(@root, abs_p), existed, prev_content))
   end
 end
 
@@ -376,6 +393,20 @@ def tool_write_file(ws: ToolWorkspace, args_v: json.JsonValue) -> ToolExecResult
       return ToolExecResult.new(false, "error: cannot create parent directory '#{parent}'")
     end
   end
+  existed_before = fs.is_file(full)
+  prev_before = ""
+  if existed_before
+    hg0 = ws.hv_guard
+    if hg0 != nil
+      match hg0.fs_read(full)
+      when .ok(ptxt)
+        prev_before = ptxt
+      when .err(_)
+      end
+    else
+      prev_before = fs.read_file(full) ?? ""
+    end
+  end
   hg = ws.hv_guard
   if hg != nil
     match hg.fs_write(full, content_opt)
@@ -386,6 +417,7 @@ def tool_write_file(ws: ToolWorkspace, args_v: json.JsonValue) -> ToolExecResult
   elsif !fs.write_file(full, content_opt)
     return ToolExecResult.new(false, "error: failed to write '#{raw_path}'")
   end
+  ws.record_snapshot(full, existed_before, prev_before)
   n_lines = str.split(content_opt, '\n').len
   ToolExecResult.new(true, "Wrote #{content_opt.len} bytes (#{n_lines} lines) to #{rel_to_root(ws.root, full)}.")
 end
@@ -462,6 +494,7 @@ def tool_edit_file(ws: ToolWorkspace, args_v: json.JsonValue) -> ToolExecResult
     return ToolExecResult.new(false, "error: internal match error")
   end
   updated = orig.slice(0, idx).to_string + new_opt + orig.slice(idx + old_opt.len, orig.len).to_string
+  ws.record_snapshot(full, true, orig)
   if hg != nil
     match hg.fs_write(full, updated)
     when .ok(_)
@@ -797,8 +830,131 @@ def execute_tool_call(ws: ToolWorkspace, call: chat_template.ToolCall, ask_fn: F
     return tool_grep_search(ws, args_v)
   elsif call.name == "run_command"
     return tool_run_command(ws, args_v)
+  elsif call.name == "project_detect"
+    return ToolExecResult.new(true, tools_lang.detect_project_summary(ws.root))
+  elsif call.name == "file_outline"
+    return tool_file_outline(ws, args_v)
+  elsif call.name == "build_and_test"
+    return tool_build_and_test(ws, args_v)
+  elsif call.name == "revert_last_edit"
+    return tool_revert_last_edit(ws)
   end
   ToolExecResult.new(false, "error: unknown tool '#{call.name}'")
+end
+
+def tool_file_outline(ws: ToolWorkspace, args_v: json.JsonValue) -> ToolExecResult
+  raw_path = json.obj_get_str(args_v, "path") ?? ""
+  if raw_path.len == 0
+    return ToolExecResult.new(false, "error: file_outline requires 'path'")
+  end
+  full = match resolve_workspace_path(ws.root, raw_path, true, ws.allow_outside)
+  when .ok(p)
+    p
+  when .err(e)
+    return ToolExecResult.new(false, "error: #{e}")
+  end
+  content: String? = nil
+  hg = ws.hv_guard
+  if hg != nil
+    match hg.fs_read(full)
+    when .ok(txt)
+      content = txt
+    when .err(e)
+      return ToolExecResult.new(false, "error: #{e}")
+    end
+  else
+    content = fs.read_file(full)
+  end
+  if content == nil
+    return ToolExecResult.new(false, "error: failed to read '#{raw_path}'")
+  end
+  ToolExecResult.new(true, tools_lang.extract_file_outline(rel_to_root(ws.root, full), content))
+end
+
+def tool_build_and_test(ws: ToolWorkspace, args_v: json.JsonValue) -> ToolExecResult
+  lang = json.obj_get_str(args_v, "language") ?? "auto"
+  target = json.obj_get_str(args_v, "target") ?? ""
+  if target.len > 0
+    match resolve_workspace_path(ws.root, target, false, ws.allow_outside)
+    when .ok(rp)
+      target = rel_to_root(ws.root, rp)
+    when .err(e)
+      return ToolExecResult.new(false, "error: #{e}")
+    end
+  end
+  cmd = tools_lang.build_and_test_command(ws.root, lang, target)
+  if cmd.len == 0
+    return ToolExecResult.new(false, "error: could not determine build/test command for language='#{lang}' target='#{target}'")
+  end
+  timeout_ms = json.obj_get_i64(args_v, "timeout_ms") ?? 30000
+  if timeout_ms < 100
+    timeout_ms = 100
+  elsif timeout_ms > 300000
+    timeout_ms = 300000
+  end
+  wrapped = "cd #{shell_single_quote(ws.root)} && #{cmd}"
+  timeout_bin = process.look_path("timeout")
+  cap_res = Result[process.ProcessOutput, String].err("not executed")
+  if timeout_bin != nil
+    secs = (timeout_ms + 999) / 1000
+    if secs < 1
+      secs = 1
+    end
+    cap_res = process.capture(timeout_bin, ["-k", "1", "#{secs}", "/bin/sh", "-c", wrapped])
+  else
+    cap_res = process.capture("/bin/sh", ["-c", wrapped])
+  end
+  match cap_res
+  when .err(e)
+    ToolExecResult.new(false, "error: #{e}")
+  when .ok(po)
+    combined = "#{po.stdout}\n#{po.stderr}"
+    diags = tools_lang.extract_diagnostics(combined)
+    parts = Array[String].new()
+    parts.push("command: #{cmd}")
+    parts.push("exit_code: #{po.status}")
+    if diags.len > 0
+      parts.push(diags)
+    end
+    if po.stdout.len > 0
+      parts.push("stdout:\n#{truncate_output(po.stdout, 4096)}")
+    end
+    if po.stderr.len > 0
+      parts.push("stderr:\n#{truncate_output(po.stderr, 4096)}")
+    end
+    ToolExecResult.new(po.status == 0, truncate_output(str.join(parts, "\n"), ws.max_output_bytes))
+  end
+end
+
+def tool_revert_last_edit(ws: ToolWorkspace) -> ToolExecResult
+  if ws.edit_history.len == 0
+    return ToolExecResult.new(false, "error: no edits recorded in this session to revert")
+  end
+  snap = ws.edit_history[ws.edit_history.len - 1]
+  trimmed = Array[EditSnapshot].new()
+  i: Usize = 0
+  while i + 1 < ws.edit_history.len
+    trimmed.push(ws.edit_history[i])
+    i += 1
+  end
+  ws.edit_history = trimmed
+  if !snap.existed
+    if fs.exists(snap.abs_path) and !fs.remove(snap.abs_path)
+      return ToolExecResult.new(false, "error: failed to remove created file '#{snap.rel_path}'")
+    end
+    return ToolExecResult.new(true, "Reverted creation of #{snap.rel_path} (file removed).")
+  end
+  hg = ws.hv_guard
+  if hg != nil
+    match hg.fs_write(snap.abs_path, snap.prev_content)
+    when .ok(_)
+    when .err(e)
+      return ToolExecResult.new(false, "error: #{e}")
+    end
+  elsif !fs.write_file(snap.abs_path, snap.prev_content)
+    return ToolExecResult.new(false, "error: failed to restore '#{snap.rel_path}'")
+  end
+  ToolExecResult.new(true, "Reverted last edit to #{snap.rel_path} (#{snap.prev_content.len} bytes restored).")
 end
 
 def coding_agent_tools() -> Array[chat_template.ToolDef]
@@ -837,6 +993,26 @@ def coding_agent_tools() -> Array[chat_template.ToolDef]
       "run_command",
       "Run a shell command inside the workspace root and return exit code, stdout, and stderr.",
       "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Shell command to execute\"},\"timeout_ms\":{\"type\":\"integer\",\"description\":\"Timeout in milliseconds (default 30000)\"}},\"required\":[\"command\"]}"
+    ),
+    chat_template.ToolDef.new(
+      "project_detect",
+      "Detect project manifests, languages (H, HV, V, C, C++, Rust, Go), and installed compilers.",
+      "{\"type\":\"object\",\"properties\":{}}"
+    ),
+    chat_template.ToolDef.new(
+      "file_outline",
+      "Extract top-level symbols and function/struct/class signatures with line numbers from a source file.",
+      "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Relative or workspace source file path\"}},\"required\":[\"path\"]}"
+    ),
+    chat_template.ToolDef.new(
+      "build_and_test",
+      "Run a scoped check/build/test for H, HV, V, C, C++, Rust, or Go and return structured diagnostics.",
+      "{\"type\":\"object\",\"properties\":{\"language\":{\"type\":\"string\",\"description\":\"auto|h|hv|v|c|cpp|rust|go\"},\"target\":{\"type\":\"string\",\"description\":\"Optional relative file or package target\"},\"timeout_ms\":{\"type\":\"integer\",\"description\":\"Timeout in milliseconds (default 30000)\"}}}"
+    ),
+    chat_template.ToolDef.new(
+      "revert_last_edit",
+      "Undo the most recent write_file or edit_file operation performed in this session.",
+      "{\"type\":\"object\",\"properties\":{}}"
     )
   ]
 end

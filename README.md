@@ -9,9 +9,6 @@ Standalone local LLM runner, OpenAI/Codex API server, and local coding agent wri
 > [!WARNING]
 > Targets Linux `x86_64` only. Built and tested on Linux `x86_64`; behavior on other hardware or operating systems is untested.
 
-> [!NOTE]
-> AI was used throughout development of this project.
-
 ## Installation
 
 Requires the [H toolchain](https://github.com/hlangdev/h-lang) (`hlc` and `hlpkg`).

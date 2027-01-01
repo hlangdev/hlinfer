@@ -17,6 +17,7 @@ All contributions to **hlinfer** (`hlangdev/hlinfer`) are submitted under the [B
 
 ## Pull Requests
 
+- **Signed commits required:** All pull request commits must carry a GitHub-verified commit signature (SSH or GPG).
 - Keep changes focused on the files needed for the fix or feature.
 - Describe what changed and list the `make build` / `make test` checks you ran.
 - Do not include personal names, home directory paths, email addresses, or machine identifiers in code, tests, docs, or commit history.

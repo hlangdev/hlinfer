@@ -4,7 +4,7 @@ Contributions, bug fixes, and test reports from other hardware and operating sys
 
 ## Build & Test
 
-Requires the [H toolchain](https://github.com/hlangdev/h-lang) (`hlc` and `hlpkg`):
+Requires the [H toolchain](https://github.com/hlangdev/H) (`hlc` and `hlpkg`):
 
 ```sh
 make build

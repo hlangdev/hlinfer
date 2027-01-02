@@ -11,7 +11,7 @@ Standalone local LLM runner, OpenAI/Codex API server, and local coding agent wri
 
 ## Installation
 
-Requires the [H toolchain](https://github.com/hlangdev/h-lang) (`hlc` and `hlpkg`).
+Requires the [H toolchain](https://github.com/hlangdev/H) (`hlc` and `hlpkg`).
 
 ### Install Script
 
@@ -81,7 +81,7 @@ Start the OpenAI and Codex CLI compatible HTTP/1.1 API server (`GET /health`, `G
 hlinfer serve coder --host 127.0.0.1 --port 8080 --api-key "$API_KEY"
 ```
 
-Start the built-in local coding agent (workspace-confined file, search, and command tools with `ask`, `auto`, or `read-only` approval policies and `AGENTS.md` context loading), or enable optional [HV ("H Vigil")](https://github.com/hlangdev/hv-lang) dual-plane sandboxing with `--sandbox hv`:
+Start the built-in local coding agent (workspace-confined file, search, and command tools with `ask`, `auto`, or `read-only` approval policies and `AGENTS.md` context loading), or enable optional [HV ("H Vigil")](https://github.com/hlangdev/HV) dual-plane sandboxing with `--sandbox hv`:
 
 ```sh
 hlinfer agent coder --cwd . --approval ask

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 # Stateless 6-language project detection, symbol outline extraction, build/test
 # command selection, and structured compiler diagnostic formatting (H, HV, V, C, C++, Rust, Go).
 

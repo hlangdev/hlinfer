@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 # Optional pure-H host client for HV ("H Vigil") Dual-Plane guard workers.
 # Speaks the 16-byte HVHM framed pipe protocol (HV_HOST_RX_FD / HV_HOST_TX_FD)
 # without linking hv_os.o or calling fork() inside multi-threaded inference.
